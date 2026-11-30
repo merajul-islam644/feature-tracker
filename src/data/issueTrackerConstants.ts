@@ -1,10 +1,9 @@
-// Static reference data for the Issue Tracker feature — labels, prompts,
-// and the initial empty verification-run state.
+// Static reference data for the Issue Tracker feature — the verification
+// check catalog and the initial empty verification-run state.
 //
 // What lives here is NOT business data: verification checks (the menu of
-// scopes the user can opt into), suggested chat prompts, the idle
-// VerificationRun shape (used to seed `useState` before any run starts),
-// and the AI greeting message that seeds a fresh conversation.
+// scopes the user can opt into) and the idle VerificationRun shape (used
+// to seed `useState` before any run starts).
 //
 // Mutable data lives in the Blocks data collections instead — see
 // `blocks/data/schemas/VerificationTarget.json`, `Secret.json`, and
@@ -13,7 +12,6 @@
 // so a refresh, another device, or a second user never sees stale rows.
 
 import type {
-  ChatMessage,
   VerificationCheck,
   VerificationRun,
 } from "@/types/issue-tracker";
@@ -34,35 +32,6 @@ export const verificationChecks: VerificationCheck[] = [
   { id: "accessibility",  label: "Accessibility",   description: "Basic a11y: labels, contrast, keyboard reach.", recommended: false },
   { id: "performance",    label: "Performance",     description: "Pages reach interactive under threshold.",      recommended: false },
   { id: "all_functionality", label: "All Functionality", description: "Walks every reachable page and exercises links, buttons, and forms across the whole app.", recommended: false },
-];
-
-// ────────────────────────────────────────────────────────────────────────────
-//  Suggested prompts (section 7.3)
-// ────────────────────────────────────────────────────────────────────────────
-
-export const suggestedPrompts: string[] = [
-  "Verify all applications",
-  "Show critical issues",
-  "Check MailCraft login flow",
-  "Verify ISSUE-001 again",
-  "What changed since the last verification?",
-  "Verify https://example.com right now",
-];
-
-// ────────────────────────────────────────────────────────────────────────────
-//  Initial chat — the AI greeting shown when a new session has no persisted
-//  history. Mirrored on the server when the first assistant turn gets saved
-//  (useAppendChatMessage fires for every assistant reply).
-// ────────────────────────────────────────────────────────────────────────────
-
-export const mockInitialChat: ChatMessage[] = [
-  {
-    id: "msg-seed-1",
-    role: "assistant",
-    content:
-      "Hello! I'm the AI assistant. I can see your targets, scope, and open issues, and I can build and edit code in your workspace. Routine actions (reading, writing files, installing packages) run right away — I only ask before anything destructive or shared. Tell me what to do.",
-    timestamp: new Date().toISOString(),
-  },
 ];
 
 // ────────────────────────────────────────────────────────────────────────────

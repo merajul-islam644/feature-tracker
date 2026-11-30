@@ -13,7 +13,7 @@ import type { ServerResponse } from "http";
 //  `CHAT_PROVIDERS`. Each provider accepts the same Anthropic-format
 //  request body the client sends to `/api/ai/chat`, calls its native
 //  upstream, and returns a response in Anthropic-format JSON so the React
-//  client (`issueTrackerApi.ts → sendChatMessage`) parses exactly one
+//  client (`workbenchAi.ts`, the workbench AI engine) parses exactly one
 //  wire shape. Adding Gemini / Bedrock / Mistral later is a single new
 //  `createXxxChatProvider` factory + one entry in `CHAT_PROVIDERS`.
 //
@@ -46,8 +46,8 @@ type AnthropicRequestBody = {
   }>;
 };
 
-// Wire shape we return to the client — exactly what `sendChatMessage`
-// already parses (content[] with type:"text" / type:"tool_use").
+// Wire shape we return to the client — exactly what the workbench AI
+// engine already parses (content[] with type:"text" / type:"tool_use").
 type AnthropicResponseContent =
   | { type: "text"; text: string }
   | {

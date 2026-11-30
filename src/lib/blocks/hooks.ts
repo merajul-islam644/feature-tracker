@@ -24,14 +24,12 @@ import {
 } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
 import { useActiveEnv } from "@/contexts/ActiveEnvContext";
-import { dequeueAll, enqueueOutbox, type OutboxEntry } from "../chatOutbox";
 import { blocksClient } from "./client";
 import {
   createdByFilter,
   featuresCollection,
   flowsCollection,
   projectsCollection,
-  chatMessagesCollection,
   directMessagesCollection,
   callSignalsCollection,
   announcementsCollection,
@@ -54,7 +52,6 @@ import {
   mailMessagesCollection,
   toAnnouncement,
   toCallSignal,
-  toChatMessage,
   toDirectMessage,
   toEnvironment,
   toFeature,
@@ -112,7 +109,6 @@ import {
   type FlowTestStatus,
   type MailMessage,
   type MemberProjectAssignment,
-  type PersistedChatMessage,
   type Project,
   type ProjectCustomEnv,
   type SecretBindings,
@@ -139,7 +135,6 @@ import {
   useUnhideAnnouncement,
 } from "./hiddenAnnouncements";
 import type {
-  ChatSessionSummary,
   Issue,
   IssueStatus,
   Secret,
@@ -410,9 +405,6 @@ export const queryKeys = {
   flows: (userId: string, featureId: string) =>
     ["flows", userId, featureId] as const,
   dashboard: (userId: string) => ["dashboard", userId] as const,
-  chatHistory: (userId: string, sessionId: string) =>
-    ["chat", userId, sessionId] as const,
-  chatSessions: (userId: string) => ["chat-sessions", userId] as const,
   // Member-to-member direct messages — the /chat page's inbox+outbox feed.
   directMessages: (userId: string) => ["direct-messages", userId] as const,
   // WebRTC call signaling rows addressed to/from the current user. Two-call
@@ -1139,367 +1131,6 @@ export async function fetchProjectContents(
     })
     .map((f) => toFlow(f as Parameters<typeof toFlow>[0], projectId));
   return { features, flows };
-}
-
-// Loads every persisted chat message for one session in CreatedDate order.
-// Greeting / seed messages are not in the store — the caller prepends them
-// when the result is empty.
-//
-// The read window keeps the NEWEST 1000 rows, not the oldest: a long agent
-// build persists hundreds of rows (every narration + tool result), and an
-// ascending read silently dropped the newest turns on restore — the panel
-// came back showing the ancient tail of the conversation and the agent's
-// context (built from this state) "woke up" believing an older project was
-// still the task, re-generating the wrong app end to end (observed live
-// 2026-10-09). Sorted descending server-side, reversed back to
-// chronological here for rendering.
-export function useChatHistory(
-  sessionId: string,
-  opts?: { enabled?: boolean },
-): UseQueryResult<PersistedChatMessage[]> {
-  const { currentUser } = useAuth();
-  const userId = currentUser?.id ?? "";
-  return useQuery({
-    queryKey: queryKeys.chatHistory(userId, sessionId),
-    // The floating assistant passes `enabled` so the history read only
-    // fires while the panel is actually open — closed launcher, no read.
-    enabled: Boolean(userId && sessionId) && (opts?.enabled ?? true),
-    queryFn: async () => {
-      const raw = await chatMessagesCollection.list({
-        filter: { ...createdByFilter(userId), sessionId },
-        pageNo: 1,
-        pageSize: 1000,
-        sort: { CreatedDate: -1 },
-      });
-      return unwrapPaged<unknown>(raw).items
-        .map((m) => toChatMessage(m as Parameters<typeof toChatMessage>[0]))
-        .reverse();
-    },
-  });
-}
-
-// List every chat session the user has stored messages under. We don't keep
-// a separate Session collection, so this pulls the user's persisted chat
-// rows (pageSize 1000 — one long agent build alone persists hundreds of
-// rows, and a 200-row window made older sessions vanish from History;
-// observed live 2026-10-09) and reduces them client-side into one summary
-// per sessionId. Sessions with
-// zero saved messages are intentionally absent — a brand-new session exists
-// in localStorage but never had a message persisted yet, so it shows up
-// only after the first user turn.
-export function useChatSessions(opts?: {
-  enabled?: boolean;
-}): UseQueryResult<ChatSessionSummary[]> {
-  const { currentUser } = useAuth();
-  const userId = currentUser?.id ?? "";
-  return useQuery({
-    queryKey: queryKeys.chatSessions(userId),
-    // Same page-scoped policy as `useChatHistory` — the session list is
-    // only rendered inside the open assistant panel.
-    enabled: Boolean(userId) && (opts?.enabled ?? true),
-    queryFn: async () => {
-      const raw = await chatMessagesCollection.list({
-        filter: createdByFilter(userId),
-        pageNo: 1,
-        pageSize: 1000,
-        // Newest first so the reduce passes through the most-recent message
-        // for each sessionId — its `CreatedDate` is the session's
-        // `lastActivity`. Sessions are sorted desc again below.
-        sort: { CreatedDate: -1 },
-      });
-      const messages = unwrapPaged<unknown>(raw).items.map((m) =>
-        toChatMessage(m as Parameters<typeof toChatMessage>[0]),
-      );
-      const summaries = new Map<string, ChatSessionSummary>();
-      for (const m of messages) {
-        const existing = summaries.get(m.sessionId);
-        // Newest-first sort: the first row we see for a session is its most
-        // recent message. We use that as the session's `lastActivity` and
-        // seed the title with the most recent user turn — when you scan
-        // History you want to recognise a conversation by what's happening
-        // now, not what you asked an hour ago. If the most recent message
-        // is assistant-only, we fall back to the latest user turn we see
-        // as we walk backward in time.
-        const isUser = m.role === "user";
-        const titleCandidate = isUser ? m.content.trim() : null;
-        if (!existing) {
-          summaries.set(m.sessionId, {
-            sessionId: m.sessionId,
-            title: truncate(titleCandidate ?? "New conversation", 60),
-            lastActivity: m.timestamp,
-            messageCount: 1,
-          });
-          continue;
-        }
-        existing.messageCount += 1;
-        if (m.timestamp < existing.lastActivity) {
-          existing.lastActivity = m.timestamp;
-        }
-        if (titleCandidate && existing.title === "New conversation") {
-          existing.title = truncate(titleCandidate, 60);
-        }
-      }
-      return Array.from(summaries.values()).sort(
-        (a, b) => +new Date(b.lastActivity) - +new Date(a.lastActivity),
-      );
-    },
-  });
-}
-
-function truncate(text: string, max: number): string {
-  const clean = text.replace(/\s+/g, " ");
-  return clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}…`;
-}
-
-// Delete every persisted message for one chat session. We don't keep a
-// Session collection — sessions are derived from message rows sharing a
-// `sessionId`, so a session delete is "delete all messages where
-// sessionId = X". The list call paginates at 500 (one conversation rarely
-// has more) and the deletes run serially so the gateway's per-request
-// rate-limit window isn't exhausted by a fan-out. Errors on individual
-// row deletes are swallowed so a single 403 doesn't leave the user with
-// half-deleted history visible.
-//
-// If a row's delete fails we still consider the session removed from
-// the user's perspective once the list has been repulled — the worst
-// case is a stale ghost message that reappears on next refresh, which
-// is preferable to blocking the whole delete on one transient failure.
-export function useDeleteChatSession(): UseMutationResult<
-  { sessionId: string; deleted: number },
-  Error,
-  string
-> {
-  const { currentUser } = useAuth();
-  const qc = useQueryClient();
-  const userId = currentUser?.id ?? "";
-  return useMutation({
-    mutationFn: async (sessionId: string) => {
-      const raw = await chatMessagesCollection.list({
-        filter: { ...createdByFilter(userId), sessionId },
-        pageNo: 1,
-        pageSize: 500,
-      });
-      const messages = unwrapPaged<unknown>(raw).items;
-      let deleted = 0;
-      for (const m of messages) {
-        const id = (m as { ItemId?: string }).ItemId;
-        if (!id) continue;
-        try {
-          await chatMessagesCollection.delete(id);
-          deleted += 1;
-        } catch (err) {
-          console.warn(
-            `Failed to delete chat message ${id} while removing session ${sessionId}:`,
-            err,
-          );
-        }
-      }
-      return { sessionId, deleted };
-    },
-    onSuccess: (_res, sessionId) => {
-      // The current session's history is now empty — invalidate it so the
-      // greeting rehydrates. Same for the sessions list (the row should
-      // disappear); user-scoped key so it works across users.
-      qc.invalidateQueries({
-        queryKey: queryKeys.chatHistory(userId, sessionId),
-      });
-      qc.invalidateQueries({ queryKey: queryKeys.chatSessions(userId) });
-    },
-  });
-}
-
-// Rename a chat session. The session title is *derived* from the most
-// recent user message (`useChatSessions` walks messages to build titles),
-// so "rename" actually rewrites that message's content. We update the
-// first user-authored row we find — walking backward in the (CreatedDate
-// desc) list so we prefer the latest user turn.
-//
-// Updates only the `content` field; role/sessionId/createdAt pass through
-// unchanged. `requiredOn: 3` on the schema means echo is mandatory, and
-// the gateway revalidates every required field on each PATCH.
-export function useRenameChatSession(): UseMutationResult<
-  { sessionId: string; newTitle: string },
-  Error,
-  { sessionId: string; newTitle: string }
-> {
-  const { currentUser } = useAuth();
-  const qc = useQueryClient();
-  const userId = currentUser?.id ?? "";
-  return useMutation({
-    mutationFn: async ({ sessionId, newTitle }) => {
-      const trimmed = newTitle.trim();
-      if (!trimmed) throw new Error("Title cannot be empty.");
-      const raw = await chatMessagesCollection.list({
-        filter: { ...createdByFilter(userId), sessionId },
-        pageNo: 1,
-        pageSize: 500,
-        sort: { CreatedDate: -1 },
-      });
-      const messages = unwrapPaged<unknown>(raw).items;
-      // Walk forward in the list until we find a user-authored message —
-      // messages are newest-first, so the latest user turn is the row we
-      // want to rewrite. If we can't find one (a session that has only
-      // assistant / system turns), we throw — the caller should surface
-      // a friendly message.
-      const target = messages.find(
-        (m) => (m as { role?: string }).role === "user",
-      );
-      if (!target)
-        throw new Error("Cannot rename: no user turn in this session.");
-      const id = (target as { ItemId?: string }).ItemId;
-      const role = (target as { role?: string }).role ?? "user";
-      const actionsJson =
-        (target as { actionsJson?: string }).actionsJson ?? "";
-      if (!id) throw new Error("Cannot rename: target message missing id.");
-      await chatMessagesCollection.update(id, {
-        sessionId,
-        role,
-        content: trimmed,
-        actionsJson,
-      });
-      return { sessionId, newTitle: trimmed };
-    },
-    onSuccess: (_res, vars) => {
-      qc.invalidateQueries({
-        queryKey: queryKeys.chatHistory(userId, vars.sessionId),
-      });
-      qc.invalidateQueries({ queryKey: queryKeys.chatSessions(userId) });
-    },
-  });
-}
-
-// --- Chat-message outbox drain ----------------------------------------------
-//
-// ../chatOutbox parks chat-message writes that exhausted their retries; this
-// drain re-attempts them until the cloud takes them. The timer starts once
-// per page load (the issue-tracker provider mounts this hook app-wide) and
-// every successful append piggybacks a flush, so a calm gateway drains the
-// queue within a couple of messages instead of waiting out the interval.
-
-let outboxDrainRunning = false;
-let outboxDrainTimer: ReturnType<typeof setInterval> | null = null;
-let outboxInitialDrainDone = false;
-
-async function drainChatOutbox(): Promise<void> {
-  if (outboxDrainRunning) return;
-  outboxDrainRunning = true;
-  try {
-    const pending = dequeueAll();
-    const failed: OutboxEntry[] = [];
-    for (const entry of pending) {
-      try {
-        await chatMessagesCollection.create({
-          sessionId: entry.sessionId,
-          role: entry.role,
-          content: entry.content,
-          actionsJson: entry.actionsJson,
-        });
-      } catch {
-        // Gateway still refusing — keep this entry for the next tick.
-        failed.push(entry);
-      }
-    }
-    for (const entry of failed) enqueueOutbox(entry);
-  } finally {
-    outboxDrainRunning = false;
-  }
-}
-
-function ensureOutboxDrain(): void {
-  if (outboxDrainTimer !== null) return;
-  outboxDrainTimer = setInterval(() => {
-    void drainChatOutbox();
-  }, 60_000);
-}
-
-export function useAppendChatMessage(): UseMutationResult<
-  PersistedChatMessage,
-  Error,
-  {
-    sessionId: string;
-    role: "user" | "assistant" | "system";
-    content: string;
-    actions?: PersistedChatMessage["actions"];
-  }
-> {
-  const { currentUser } = useAuth();
-  const qc = useQueryClient();
-  const userId = currentUser?.id ?? "";
-  // First mount after a page load: retry anything queued by a previous
-  // session that crashed or was reloaded mid-outage.
-  if (!outboxInitialDrainDone) {
-    outboxInitialDrainDone = true;
-    ensureOutboxDrain();
-    void drainChatOutbox();
-  }
-  return useMutation({
-    // Retry transient failures: callers fire-and-forget these writes
-    // (`.catch(() => {})`), so without retries a gateway hiccup silently
-    // ate the row — during one HTTP2-protocol-error storm on the data
-    // gateway, an entire agent session's history failed to persist and
-    // the conversation could not be restored after reload (observed live
-    // 2026-10-09). A rare duplicated row (attempt landed server-side but
-    // the response was lost) is cosmetic next to a lost conversation.
-    retry: 3,
-    retryDelay: 2000,
-    mutationFn: async (input) => {
-      const created = (await chatMessagesCollection.create({
-        sessionId: input.sessionId,
-        role: input.role,
-        content: input.content,
-        // JSON-stringify ChatAction[] because the schema's field types are
-        // primitives; toChatMessage parses it back on read.
-        actionsJson: input.actions ? JSON.stringify(input.actions) : "",
-      })) as {
-        data?: {
-          ItemId: string;
-          sessionId: string;
-          role: string;
-          content: string;
-          actionsJson?: string;
-          CreatedDate: string;
-          LastUpdatedDate: string;
-        };
-      };
-      const item =
-        created.data ??
-        (created as unknown as {
-          ItemId: string;
-          sessionId: string;
-          role: string;
-          content: string;
-          actionsJson?: string;
-          CreatedDate: string;
-          LastUpdatedDate: string;
-        });
-      return toChatMessage(item as Parameters<typeof toChatMessage>[0]);
-    },
-    onError: (_err, vars) => {
-      // Retries exhausted — park the write in the local outbox so a later
-      // drain can still persist it. The fire-and-forget callers swallow
-      // this error, which is exactly how whole sessions used to vanish.
-      enqueueOutbox({
-        sessionId: vars.sessionId,
-        role: vars.role,
-        content: vars.content,
-        actionsJson: vars.actions ? JSON.stringify(vars.actions) : "",
-        ts: Date.now(),
-      });
-      ensureOutboxDrain();
-    },
-    onSuccess: (_msg, vars) => {
-      qc.invalidateQueries({
-        queryKey: queryKeys.chatHistory(userId, vars.sessionId),
-      });
-      // Refresh the user's session list too — a brand-new session surfaces
-      // for the first time after this mutation, and an existing one's
-      // title/lastActivity/messageCount may have changed.
-      qc.invalidateQueries({ queryKey: queryKeys.chatSessions(userId) });
-      // Calm-weather flush: piggyback the drain on this success so queued
-      // entries land promptly instead of waiting out the 60s interval.
-      void drainChatOutbox();
-    },
-  });
 }
 
 // --- Direct messages (member chat) ------------------------------------------

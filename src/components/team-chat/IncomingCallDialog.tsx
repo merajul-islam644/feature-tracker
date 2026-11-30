@@ -1,6 +1,6 @@
 // Global ring/accept/decline prompt.
 //
-// Mounted once in AppLayout next to <GlobalChatAssistant /> + <Toaster />.
+// Mounted once in AppLayout next to <Toaster />.
 // Subscribes to the same incoming-call query the auto-open hook drives,
 // and switches into the full <CallDialog role="answerer" /> on Accept.
 //

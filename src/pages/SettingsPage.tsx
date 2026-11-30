@@ -646,11 +646,10 @@ function AiGatewayConfigSection() {
             tools: [],
           }),
         });
-      // Mirror the chat client's retry list (see issueTrackerApi.ts
-      // sendChatMessage): 499/502/503/504/429 are transient infra
-      // hiccups — one retry on the same socket failure masks Azure ALB
-      // / Cloud Run keep-alive noise that otherwise surfaces here as
-      // "Connection failed with status 499".
+      // 499/502/503/504/429 are transient infra hiccups — one retry on
+      // the same socket failure masks Azure ALB / Cloud Run keep-alive
+      // noise that otherwise surfaces here as "Connection failed with
+      // status 499".
       let res = await chatFetch();
       for (
         let attempt = 1;
