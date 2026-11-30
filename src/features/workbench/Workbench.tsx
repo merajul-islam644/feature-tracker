@@ -68,6 +68,7 @@ export function Workbench({ project, variant = "tests" }: {
   const panelVisible = useWorkbench((s) => s.panelVisible);
   const panelTab = useWorkbench((s) => s.panelTab);
   const panelMaximized = useWorkbench((s) => s.panelMaximized);
+  const panelHeight = useWorkbench((s) => s.panelHeight);
   const aiProposals = useWorkbench((s) => s.aiProposals);
   const aiPanelVisible = useWorkbench((s) => s.aiPanelVisible);
   const zenMode = useWorkbench((s) => s.zenMode);
@@ -82,16 +83,53 @@ export function Workbench({ project, variant = "tests" }: {
     const sash = event.currentTarget;
     const startX = event.clientX;
     const startWidth = aiRightWidth;
-    sash.setPointerCapture(event.pointerId);
     const onMove = (move: PointerEvent): void => {
       workbenchStore.setAiRightWidth(startWidth + (startX - move.clientX));
     };
     const onUp = (): void => {
       sash.removeEventListener("pointermove", onMove);
       sash.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
     };
-    sash.addEventListener("pointermove", onMove);
-    sash.addEventListener("pointerup", onUp);
+    // Capture keeps the drag alive outside the sash's bounds. When it
+    // fails (no active pointer — synthetic events, edge cases), fall
+    // back to window listeners so the drag still tracks to the end.
+    try {
+      sash.setPointerCapture(event.pointerId);
+      sash.addEventListener("pointermove", onMove);
+      sash.addEventListener("pointerup", onUp);
+    } catch {
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    }
+  }
+
+  /** Panel sash (the editor ↔ bottom-panel boundary): dragging UP GROWS
+   *  the panel — the vertical twin of the AI column's sash. */
+  function startPanelResize(event: ReactPointerEvent<HTMLDivElement>): void {
+    event.preventDefault();
+    const sash = event.currentTarget;
+    const startY = event.clientY;
+    const startHeight = panelHeight;
+    const onMove = (move: PointerEvent): void => {
+      workbenchStore.setPanelHeight(startHeight + (startY - move.clientY));
+    };
+    const onUp = (): void => {
+      sash.removeEventListener("pointermove", onMove);
+      sash.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    // Same capture-with-fallback contract as startAiZoneResize.
+    try {
+      sash.setPointerCapture(event.pointerId);
+      sash.addEventListener("pointermove", onMove);
+      sash.addEventListener("pointerup", onUp);
+    } catch {
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    }
   }
   const aiProposal = aiProposals[0];
   /** Diff-review surface (opened from the AI panel's "Review diffs"). */
@@ -574,10 +612,12 @@ export function Workbench({ project, variant = "tests" }: {
 
         {panelVisible ? (
           <BottomPanel
+            height={panelHeight}
             maximized={panelMaximized}
             onClearOutput={ws.clearOutput}
             onClose={() => workbenchStore.togglePanel()}
             onOpenFolder={() => void ws.openFolder()}
+            onResizeStart={startPanelResize}
             onTabChange={(tab) => workbenchStore.setPanelTab(tab)}
             onToggleMaximize={() => workbenchStore.togglePanelMaximize()}
             opening={ws.opening}

@@ -24,6 +24,10 @@ export const SIDEBAR_MAX_WIDTH = 720;
 /** Right zone (AI chat column) width bounds for its sash drag. */
 export const AI_RIGHT_MIN_WIDTH = 240;
 export const AI_RIGHT_MAX_WIDTH = 760;
+/** Bottom panel height bounds for its top-edge sash drag (same pattern
+ *  as the AI column's width sash — drag taller/shorter, persisted). */
+export const PANEL_MIN_HEIGHT = 120;
+export const PANEL_MAX_HEIGHT = 600;
 
 export type WorkbenchState = {
   sidebarView: SidebarView;
@@ -36,6 +40,8 @@ export type WorkbenchState = {
   panelTab: PanelTab;
   /** Panel stretched tall (VS Code's maximize). */
   panelMaximized: boolean;
+  /** Bottom panel height in px (dragged via its top-edge sash). */
+  panelHeight: number;
   /** GLOBAL AI panel — independent of sidebarView: once opened it stays
    *  visible across every sidebar view switch until the user closes it. */
   aiPanelVisible: boolean;
@@ -69,6 +75,7 @@ let state: WorkbenchState = {
   panelVisible: false,
   panelTab: "output",
   panelMaximized: false,
+  panelHeight: 240,
   aiPanelVisible: false,
   zenMode: false,
   aiRightWidth: 360,
@@ -115,6 +122,7 @@ function persistSession(): void {
         panelVisible: state.panelVisible,
         panelTab: state.panelTab,
         panelMaximized: state.panelMaximized,
+        panelHeight: state.panelHeight,
         aiPanelVisible: state.aiPanelVisible,
         zenMode: state.zenMode,
         aiRightWidth: state.aiRightWidth
@@ -137,6 +145,7 @@ const SESSION_FIELDS: (keyof WorkbenchState)[] = [
   "panelVisible",
   "panelTab",
   "panelMaximized",
+  "panelHeight",
   "aiPanelVisible",
   "zenMode",
   "aiRightWidth"
@@ -148,6 +157,10 @@ function clampWidth(width: number): number {
 
 function clampAiRightWidth(width: number): number {
   return Math.round(Math.min(AI_RIGHT_MAX_WIDTH, Math.max(AI_RIGHT_MIN_WIDTH, width)));
+}
+
+function clampPanelHeight(height: number): number {
+  return Math.round(Math.min(PANEL_MAX_HEIGHT, Math.max(PANEL_MIN_HEIGHT, height)));
 }
 
 const listeners = new Set<() => void>();
@@ -239,6 +252,11 @@ export const workbenchStore = {
   togglePanelMaximize(): void {
     set({ panelMaximized: !state.panelMaximized });
   },
+  /** Bottom-panel sash (its top edge): resizes the panel's height —
+   *  dragging UP grows it, same contract as the AI column's sash. */
+  setPanelHeight(height: number): void {
+    set({ panelHeight: clampPanelHeight(height) });
+  },
   /** ZEN: the whole workbench fills the viewport (fixed overlay above
    *  the app chrome). Escape also exits (the Workbench wires it). */
   toggleZen(): void {
@@ -325,6 +343,7 @@ export const workbenchStore = {
           ? saved.panelTab
           : "output",
       panelMaximized: typeof saved?.panelMaximized === "boolean" ? saved.panelMaximized : false,
+      panelHeight: typeof saved?.panelHeight === "number" ? clampPanelHeight(saved.panelHeight) : 240,
       aiPanelVisible: typeof saved?.aiPanelVisible === "boolean" ? saved.aiPanelVisible : false,
       zenMode: typeof saved?.zenMode === "boolean" ? saved.zenMode : false,
       aiRightWidth: typeof saved?.aiRightWidth === "number" ? clampAiRightWidth(saved.aiRightWidth) : 360

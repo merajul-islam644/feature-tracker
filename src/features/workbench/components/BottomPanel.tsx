@@ -3,7 +3,7 @@
 // chronological runner log with auto-scroll, and per-case results
 // under a pass/fail summary strip.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactPointerEvent } from "react";
 import { ChevronDown, ChevronUp, Eraser, Globe, Power, RotateCw, TerminalSquare, X } from "lucide-react";
 import { toast } from "sonner";
 import { useT } from "../../../lib/testpilot/i18n";
@@ -19,7 +19,7 @@ import type { PanelTab } from "../state/workbenchStore";
 import { readStoredShell, writeStoredShell, TerminalView, type ShellDescriptor } from "./TerminalView";
 import { fetchRunnerPairCode } from "../../../lib/runner/client";
 
-export function BottomPanel({ tab, projectId, root, outputLines, onClearOutput, onOpenFolder, opening, maximized, onToggleMaximize, outcome, runnerOnline, runnerUrl, onTabChange, onClose }: {
+export function BottomPanel({ tab, projectId, root, outputLines, onClearOutput, onOpenFolder, opening, maximized, onToggleMaximize, outcome, runnerOnline, runnerUrl, onTabChange, onClose, height, onResizeStart }: {
   tab: PanelTab;
   /** Terminals are scoped per project — each project gets its own shell. */
   projectId: string;
@@ -38,6 +38,12 @@ export function BottomPanel({ tab, projectId, root, outputLines, onClearOutput, 
   onClearOutput: () => void;
   maximized: boolean;
   onToggleMaximize: () => void;
+  /** Dragged height in px (top-edge sash) — skipped while maximized,
+   *  whose full-frame class must win over the inline size. */
+  height?: number;
+  /** Pointer handler for the top-edge resize sash (like the AI
+   *  column's sash); omit to render no sash at all. */
+  onResizeStart?: (event: ReactPointerEvent<HTMLDivElement>) => void;
   outcome: PlaywrightRunOutcome | undefined;
   runnerOnline: boolean | undefined;
   runnerUrl: string;
@@ -130,7 +136,18 @@ export function BottomPanel({ tab, projectId, root, outputLines, onClearOutput, 
   const hasOutcome = outcome !== undefined;
 
   return (
-    <section aria-label="Panel" className={`wb-panel${maximized ? " maximized" : ""}`}>
+    <section aria-label="Panel" className={`wb-panel${maximized ? " maximized" : ""}`} style={maximized ? undefined : height ? { height } : undefined}>
+      {/* Top-edge sash — drag vertically to resize the panel's height,
+          the horizontal twin of the AI column's sash. Hidden while the
+          panel is maximized (the full-frame state owns the size). */}
+      {onResizeStart && !maximized ? (
+        <div
+          aria-label="Resize panel"
+          className="wb-panel-sash"
+          onPointerDown={onResizeStart}
+          title="Drag to resize"
+        />
+      ) : null}
       <div className="wb-panel-head">
         <span className="wb-panel-tabs">
           <button
