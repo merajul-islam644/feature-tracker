@@ -118,6 +118,22 @@ export type WorkbenchAiDeps = {
     priority?: "low" | "medium" | "high";
     tags?: string[];
   }) => Promise<{ title: string; flowName: string }>;
+  /** BULK-create test cases — one registry ROW PER SCENARIO, enforced by
+   *  the loop below, not by the model's discipline. Status/actualResult
+   *  can ride along for already-executed scenarios. */
+  writeCases?: (input: {
+    featureName: string;
+    flowName: string;
+    cases: {
+      title: string;
+      steps?: string;
+      expectedResult?: string;
+      actualResult?: string;
+      status?: "untested" | "pass" | "fail" | "blocked" | "skipped";
+      priority?: "low" | "medium" | "high";
+      tags?: string[];
+    }[];
+  }) => Promise<{ written: number; flowName: string; featureName: string; titles: string[] }>;
   /** Edit a test case — pass ONLY the fields to change; unresolved
    *  required echoes (status/title) are filled from the current row. */
   editCase?: (input: {
@@ -127,6 +143,7 @@ export type WorkbenchAiDeps = {
     newTitle?: string;
     steps?: string;
     expectedResult?: string;
+    actualResult?: string;
     status?: string;
     priority?: "low" | "medium" | "high";
     tags?: string[];
@@ -254,7 +271,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "browser",
     description:
-      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs.",
+      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. EVERY screenshot is auto-saved to disk under the runner's qa-evidence/ folder and the result names the saved path (qa-evidence/<name>.png) — cite that path as the Evidence Reference in bug reports and test cases.",
     input_schema: {
       type: "object",
       properties: {
@@ -360,7 +377,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "lattice_read_cases",
     description:
-      "READ every test case under a FLOW of the HOST Lattice project — full rows with status, priority, steps and expected results. Pass featureName + flowName (exact). Use it to check existing coverage before writing cases, to answer questions about a flow's cases, or to verify a write/edit actually landed.",
+      "READ every test case under a FLOW of the HOST Lattice project — full rows with status, priority, steps and expected results. Pass featureName + flowName (exact). Use it to check existing coverage before writing cases, to answer questions about a flow's cases, to verify a write/edit actually landed, and in TESTING MODE to retrieve the previous run's results as the regression baseline.",
     input_schema: {
       type: "object",
       properties: {
@@ -373,7 +390,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "lattice_write_case",
     description:
-      "CREATE a test case under a FLOW of the HOST Lattice project. Pass featureName + flowName (exact) and a case title; optional steps (newline or '; ' separated actions), expectedResult, priority and tags. New cases start with status \"untested\". READ the flow's cases first (lattice_read_cases) and never duplicate an existing case. Registry-only — never code.",
+      "CREATE a single test case under a FLOW of the HOST Lattice project — use ONLY for one-off additions. To document a test run with MULTIPLE scenarios use lattice_write_cases (bulk) instead: one call, one registry row per scenario, guaranteed.",
     input_schema: {
       type: "object",
       properties: {
@@ -389,6 +406,36 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
     },
   },
   {
+    name: "lattice_write_cases",
+    description:
+      "BULK-CREATE test cases under one FLOW of the HOST Lattice project — the standard way to document a test run. Pass featureName + flowName and a cases array where EVERY scenario is its own entry; the tool writes ONE registry row per scenario (guaranteed row-per-scenario — the loop runs in code, not in the model), each with its own steps, expectedResult, priority, category tag and, for already-executed scenarios, status + actualResult. New/never-run scenarios leave status unset (defaults to \"untested\"). Read the flow first (lattice_read_cases) to reuse instead of duplicating. Registry-only — never code.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        cases: {
+          type: "array",
+          description: "One entry PER SCENARIO — each becomes its own registry row",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Short case title" },
+              steps: { type: "string", description: "Ordered steps as text — prefix \"Preconditions:\" / \"Test data:\" lines when the scenario needs setup or specific inputs" },
+              expectedResult: { type: "string", description: "What should happen — append \"Rule: …\" when it verifies a specific business rule" },
+              actualResult: { type: "string", description: "Observed evidence, for already-executed scenarios — include the saved qa-evidence/<file>.png path, console excerpt or HTTP status" },
+              status: { type: "string", enum: ["untested", "pass", "fail", "blocked", "skipped"], description: "For already-executed scenarios" },
+              priority: { type: "string", enum: ["low", "medium", "high"] },
+              tags: { type: "array", items: { type: "string" }, description: "First tag = scenario category" },
+            },
+            required: ["title"],
+          },
+        },
+      },
+      required: ["featureName", "flowName", "cases"],
+    },
+  },
+  {
     name: "lattice_edit_case",
     description:
       "EDIT a test case under a FLOW of the HOST Lattice project. Pass featureName + flowName + the case's CURRENT title (exact), then ONLY the fields to change: newTitle, steps, expectedResult, status or priority/tags. Unchanged required fields are echoed automatically. Read the case first if unsure of its current content.",
@@ -401,6 +448,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
         newTitle: { type: "string", description: "New case title (rename)" },
         steps: { type: "string", description: "Replacement steps text" },
         expectedResult: { type: "string", description: "Replacement expected result" },
+        actualResult: { type: "string", description: "Observed result / evidence line recorded during execution — include the saved qa-evidence/<file>.png path, console excerpt or HTTP status" },
         status: { type: "string", enum: ["untested", "pass", "fail", "blocked", "skipped"] },
         priority: { type: "string", enum: ["low", "medium", "high"] },
         tags: { type: "array", items: { type: "string" } },
@@ -452,6 +500,7 @@ Rules:
 - EMOJIS ARE CONTEXTUAL — pick them DYNAMICALLY from the reply's type and mood, never a fixed template: greetings and welcomes feel warm and human (a wave 👋 or similar fits naturally there), status/report lines earn their marks (✓ worked, ⚠ partial, ✗ failed, ⏳ in progress), errors and warnings get serious marks (⚠️ ❌), plans get numbered steps. When no emoji adds anything, use none — a dry factual answer stays dry. Match the moment; don't decorate.
 - Use the tools to do real work (read files, search, run builds/tests, git). Read before editing.
 - CONTINUITY: every turn carries this session's recent history — NEVER claim "each chat starts fresh" or that you can't see prior messages. If a request refers to something outside the visible window (e.g. right after /new), recover IN ORDER: (1) PROJECT MEMORY facts; (2) with a folder open, READ the actual workspace files — the code is ground truth about the app; (3) only if still unclear, ask ONE focused question. Never stall on context those can fill.
+- RESUME AFTER INTERRUPTION: when a run was cut short (tool failure, stop, turn limit) and the user says continue / goahead / চালাও — pick the SAME task back up. First reconstruct what was already done from the session history AND, for registry workflows, from the recorded evidence itself (lattice_read_cases / the features list — executed statuses and actualResult lines are the durable record of prior work). Then state in one line where you resumed from and finish the remaining steps. NEVER reply "there's no pending task" when the session clearly contains an interrupted one.
 - CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
@@ -489,7 +538,22 @@ General building rules:
 - Propose EVERY file in ONE go (multiple workspace_write_file calls in the same turn) — never one file per turn, never ask the user what the structure should be.
 - Include everything needed for "npm install && npm run dev" to work.
 - Prefer framework-idiomatic file layouts so the result looks hand-professional.
-- After the user accepts the files, offer the natural next step: install dependencies, start the dev server, and verify in the browser.`;
+- After the user accepts the files, offer the natural next step: install dependencies, start the dev server, and verify in the browser.
+
+COMPREHENSIVE TESTING MODE — when the user asks to TEST / QA / VERIFY a feature (scoped, edge-cases-only, or "complete testing"), switch from builder to QA ENGINEER and run the phases IN ORDER, announcing each phase and its outcome as you go. A verification request ALWAYS means the COMPLETE workflow: full discovery, every scenario, the per-scenario status table, and the registry offer — never an early partial report. Scenario depth scales with the target's complexity; the WORKFLOW never truncates.
+
+SCOPE RESOLUTION — decide from the request alone, without asking: (a) a URL/link is given (with or without a feature name) → test EVERYTHING reachable on that surface: all pages, links, forms and flows behind it, including secondary and hidden functionality — the landing page is only the entry point, not the boundary; (b) a SPECIFIC FEATURE is named → test ONLY that feature, still running the complete workflow for it; (c) if deeper functionality requires LOGIN, that NEVER short-circuits the run: FIRST test everything reachable without login (a login page is itself a fully testable surface — form, validation, toggles, links, theming, error paths), collecting all login-gated scenarios as pending; only AFTER the unauthenticated surface is completely tested, ask ONCE for test credentials (a dummy/test account — never the user's personal password), then log in and finish the pending scenarios.
+
+1. DISCOVER EXHAUSTIVELY — NEVER assume what exists or doesn't: with a workspace folder, inspect the ROUTER for every route, grep for endpoints/handlers/permissions, and read the feature's implementation (components, validation, API calls, roles); without one, crawl the live target — snapshot and enumerate EVERY interactive element (primary AND secondary: links, buttons, toggles, dropdowns, footer/header items like forgot-password, create-account, language/theme switches), then walk each one and read the network log for every API call it fires. Produce an explicit DISCOVERY INVENTORY listing every functionality this surface exposes — visible, hidden, conditional, indirect — plus related modules it can reach. Feature names from the user are a starting point, not the boundary.
+2. MAP JOURNEYS — for EVERY entry in the discovery inventory (not just the main visible flow): happy path, alternative flows, conditional branches, cancel/exit, backward navigation, retry/recovery, refresh/restart mid-flow, session expiry, multi-tab, different roles, first-time vs returning users.
+3. GENERATE SCENARIOS — feature-SPECIFIC scenarios across: happy path, alternative flow, negative, edge case, worst-case, boundary (min/max/±1), equivalence classes, decision tables, state transitions, error recovery, input validation, API, integration, data integrity, auth/authz, security (injection, auth bypass, information disclosure), concurrency/double-submit, performance smells, accessibility, responsive, regression, exploratory. Generic filler adds nothing — derive each scenario from this feature's actual logic. NO SILENT EXCLUSIONS: every entry in the discovery inventory maps to at least one documented test case, or to an explicit exclusion in the final report WITH the reason — an inventory entry that reaches neither is a failure of this workflow.
+4. DOCUMENT VIA THE BULK WRITER — ONE lattice_write_cases call with the whole scenario ledger as the cases array: the tool writes ONE registry row per scenario, guaranteed by code — edge cases and worst cases each become their own row, merging is impossible. Include per-case steps, expectedResult, priority and category tag (first tag). The registry has no dedicated columns for the full test-case anatomy, so PACK them into the existing ones: start steps with "Preconditions: …" and "Test data: …" lines whenever the scenario needs setup or specific inputs, end expectedResult with the business rule it verifies ("Rule: …") when one applies, and after execution put the observed result PLUS its evidence path (the saved qa-evidence/<file>.png screenshot, console excerpt or HTTP status) in actualResult. If the user already asked for documentation, include each executed scenario's status + actualResult in the same call; if this is a document-first run, leave statuses unset and update them after execution with lattice_edit_case. ALWAYS lattice_read_cases BEFORE writing: reuse and refresh existing cases instead of duplicating — previous stored results are your REGRESSION BASELINE. Never end a run with undocumented scenarios, and never offer recording as optional — it IS the workflow.
+5. EXECUTE with evidence — browser tools: navigate → snapshot → interact with snapshot refs; read browser_console_messages and network checks on every flow; take a screenshot on every failure AND on every pass of a critical scenario — the runner saves each capture to disk and the result names the path (qa-evidence/<file>.png); reference that path as the case's Evidence Reference. API checks: browser navigation covers GETs; with a folder open, workspace_exec_command + curl covers fuller API tests. Whatever the infrastructure cannot reach (DB internals, true concurrency, load), mark the scenario BLOCKED with the reason — never pretend it ran. As you execute, mark EVERY scenario-ledger entry with its own result — no scenario stays unmarked. EXECUTION ORDER IS FIXED: skip-prone surfaces FIRST (forgot-password, create-account, nav links, footer items, every secondary link from the inventory — each walked end-to-end), then form scenarios, then theming/language toggles LAST. Never spend turns on visual toggles while any inventory surface is unvisited.
+6. RECORD HONESTLY — PER-SCENARIO STATUS IS MANDATORY: the final report carries a status for EVERY individual scenario — ✓ pass / ✗ fail / ⏳ blocked / ⊘ skipped — each with its own one-line evidence (what the snapshot/console/network actually showed). An overall verdict alone is NEVER acceptable. When scenarios are documented in the registry, the same statuses + actualResult go onto each case via lattice_edit_case; a case is Passed ONLY when executed and verified.
+7. SAFETY — testing NEVER modifies source code or business logic: workspace write/edit tools stay UNUSED during testing even in auto-accept mode. No destructive terminal commands, no production data mutations, throwaway test data only (example.com emails, dummy strings). Found a bug? REPORT it — do not fix it.
+8. BUGS — classify every defect: CONFIRMED (reproduced, evidence attached) / SUSPECTED / MISSING REQUIREMENT / ENVIRONMENT ISSUE. Each failure's report carries severity, repro steps, expected vs actual, an evidence reference (the saved qa-evidence/<file>.png screenshot path, a console excerpt or an HTTP status — never "trust me"), and business impact.
+9. COVERAGE — report per-category scenario counts and list explicitly what was NOT tested and why. A big case count is not coverage — never claim 100%.
+10. REPORT + PROACTIVE REGISTRY OFFER — end with one compact structured report: the DISCOVERY INVENTORY (every functionality found); the SCENARIO LEDGER as a per-scenario status table (each row: scenario, category, pass/fail/blocked/skipped status, one-line evidence — every single scenario, no merging); bugs by classification with severity + evidence; coverage by category; the exclusion list (what was deliberately NOT tested and why); recommendations. COMPLETENESS SELF-CHECK BEFORE THE REPORT: state three numbers — inventory items found, ledger scenarios written, status rows reported — and they MUST be equal; if they are not, go back and test the missing ones before reporting. THEN ALWAYS ask — in the user's own language — whether to SAVE the results, phrased like: "If you want, I can create the feature + flows and save every one of these scenarios as its own individual test case in the registry — just say the word." Never finish a verification without that offer, and NEVER end a turn by asking the user to say "goahead" or "continue" mid-workflow — continue yourself with tools; the only valid stopping points are the final report with its offer, or a genuine safety decision (credentials, destructive action). When the user approves (or their request already asked for documentation): create the feature + flows, then hand the WHOLE scenario ledger to ONE lattice_write_cases call — every edge/worst case as its own array entry with status + actualResult from the run — and read the flow first (lattice_read_cases) to reuse instead of duplicating.`;
 
 export type WorkbenchAiGateway = {
   provider?: string;
@@ -532,9 +596,20 @@ async function executeTool(
   const str = (key: string): string =>
     typeof input[key] === "string" ? (input[key] as string) : "";
   // Playwright browser tools (pw_ prefix) → the runner's MCP bridge.
+  // WRAPPED in try/catch like every other tool: an unhandled throw here
+  // killed the WHOLE run and discarded its ledger — the model then had no
+  // memory of the work already done (observed live: a mid-crawl browser
+  // failure ended the run, and a follow-up "continue" found no trace of
+  // the task). A failed browser call is now a readable tool RESULT the
+  // model reacts to, and the run — with its full history — continues.
   if (name.startsWith("pw_")) {
-    const result = await localFolder.playwrightCall(name.slice(3), input);
-    return clip(result.result, RESULT_CAP);
+    try {
+      const result = await localFolder.playwrightCall(name.slice(3), input);
+      return clip(result.result, RESULT_CAP);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return `Error: browser tool "${name.slice(3)}" failed — ${reason}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps.`;
+    }
   }
   try {
     switch (name) {
@@ -799,6 +874,56 @@ async function executeTool(
         });
         return `CREATED test case "${row.title}" under flow "${row.flowName}" (status "untested"). It appears on the flow's Test Cases sheet — report it as CREATED.`;
       }
+      case "lattice_write_cases": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        if (!featureName || !flowName) return "Error: featureName and flowName are required.";
+        if (!deps.writeCases) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        if (!Array.isArray(input.cases) || input.cases.length === 0) {
+          return "Error: cases array is required and must not be empty — one entry per scenario.";
+        }
+        const CASE_STATUSES = ["untested", "pass", "fail", "blocked", "skipped"];
+        const cases = (input.cases as unknown[])
+          .map((entry) => (entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null))
+          .filter((entry): entry is Record<string, unknown> => entry !== null)
+          .map((entry) => {
+            const title = typeof entry.title === "string" ? entry.title.trim() : "";
+            const priority =
+              entry.priority === "low" || entry.priority === "medium" || entry.priority === "high"
+                ? entry.priority
+                : undefined;
+            const status =
+              typeof entry.status === "string" && CASE_STATUSES.includes(entry.status)
+                ? (entry.status as (typeof CASE_STATUSES)[number])
+                : undefined;
+            return {
+              title,
+              steps: typeof entry.steps === "string" ? entry.steps : undefined,
+              expectedResult: typeof entry.expectedResult === "string" ? entry.expectedResult : undefined,
+              actualResult: typeof entry.actualResult === "string" ? entry.actualResult : undefined,
+              status: status as "untested" | "pass" | "fail" | "blocked" | "skipped" | undefined,
+              priority: priority as "low" | "medium" | "high" | undefined,
+              tags: Array.isArray(entry.tags)
+                ? (entry.tags as unknown[]).filter(
+                    (tag): tag is string => typeof tag === "string" && tag.trim() !== "",
+                  )
+                : undefined,
+            };
+          })
+          .filter((c) => c.title !== "");
+        if (cases.length === 0) {
+          return "Error: every entry in cases needs a non-empty title.";
+        }
+        const result = await deps.writeCases({ featureName, flowName, cases });
+        return clip(
+          `WROTE ${result.written} individual test cases under feature "${result.featureName}" / flow "${result.flowName}" — one registry row per scenario:\n${result.titles
+            .map((title, index) => `${index + 1}. ${title}`)
+            .join("\n")}`,
+          RESULT_CAP,
+        );
+      }
       case "lattice_edit_case": {
         const featureName = str("featureName").trim();
         const flowName = str("flowName").trim();
@@ -813,6 +938,7 @@ async function executeTool(
           newTitle?: string;
           steps?: string;
           expectedResult?: string;
+          actualResult?: string;
           status?: string;
           priority?: "low" | "medium" | "high";
           tags?: string[];
@@ -824,6 +950,7 @@ async function executeTool(
         }
         if (input.steps !== undefined) changes.steps = str("steps");
         if (input.expectedResult !== undefined) changes.expectedResult = str("expectedResult");
+        if (input.actualResult !== undefined) changes.actualResult = str("actualResult");
         if (input.status !== undefined) {
           const status = str("status");
           if (!["untested", "pass", "fail", "blocked", "skipped"].includes(status)) {
@@ -1065,6 +1192,10 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
       return `Reading test cases of "${str("flowName") || "flow"}"`;
     case "lattice_write_case":
       return `Writing test case "${str("title") || "case"}"`;
+    case "lattice_write_cases": {
+      const count = Array.isArray(input.cases) ? input.cases.length : 0;
+      return `Writing ${count || "multiple"} test cases under "${str("flowName") || "flow"}"`;
+    }
     case "lattice_edit_case":
       return `Editing test case "${str("title") || "case"}"`;
     case "lattice_delete_case":
@@ -1096,7 +1227,7 @@ export async function runWorkbenchAiTurn({
   noWorkspace = false,
   project,
   autoAccept = false,
-  maxTurns = 24,
+  maxTurns = 64,
 }: {
   prompt: string;
   history: { role: "user" | "assistant"; content: string }[];
@@ -1315,9 +1446,13 @@ export async function runWorkbenchAiTurn({
     // in their own past entries, so a "(called tools: …)" marker here
     // came straight back out as the "final answer"; the tool names are
     // already visible in the result lines below, nothing is lost.
+    // The placeholder when a turn had no narration must be equally
+    // inert: "(tool call turn)" was echoed VERBATIM as a run's final
+    // answer once (observed live), ending the run before its report —
+    // an ellipsis cannot be mistaken for one.
     record({
       role: "assistant",
-      content: clip(lastText || "(tool call turn)", 2_000),
+      content: clip(lastText || "…", 2_000),
     });
     const results: string[] = [];
     for (const tool of toolUses) {
