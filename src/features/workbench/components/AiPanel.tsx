@@ -117,6 +117,24 @@ const SKILLS: { label: string; prompt: string }[] = [
   { label: "Write a README intro", prompt: "Propose a short README intro paragraph for this project." },
 ];
 
+// Titles the Test Cases sheet seeds as skeleton rows ("Test case 1..10"
+// on first open, "New test case" on manual insert). The Blocks API
+// rejects an empty `title` on insert, so these stand-ins exist only to
+// satisfy the schema — an AI-written case must FILL them (edit in
+// place) before any new row is inserted, or the sheet ends up with a
+// junk band of empty numbered rows above the real cases. Same pattern
+// the spreadsheet's own placeholder rendering treats as "no title yet".
+const SKELETON_TITLE_PATTERN = /^(Test case \d+|New test case)$/;
+const isSkeletonRow = (row: { title: string }): boolean =>
+  SKELETON_TITLE_PATTERN.test(row.title.trim());
+/** The flow's skeleton rows ("Test case 1..10" / "New test case") in
+ *  sheet order — the rows an AI-written case must FILL first. */
+const skeletonRowsOf = function <T extends { title: string; order?: string }>(cases: T[]): T[] {
+  return cases
+    .filter((row) => isSkeletonRow(row))
+    .sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0));
+};
+
 function copyText(text: string): void {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
 }
@@ -1211,17 +1229,38 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
               ? async (input) => {
                   const found = findFlow(input.featureName, input.flowName);
                   if ("error" in found) throw new Error(found.error);
-                  await addTestCaseMutation.mutateAsync({
-                    featureId: found.flow.featureId,
-                    flowId: found.flow.id,
-                    title: input.title,
-                    ...(input.steps !== undefined ? { steps: input.steps } : {}),
-                    ...(input.expectedResult !== undefined
-                      ? { expectedResult: input.expectedResult }
-                      : {}),
-                    ...(input.priority ? { priority: input.priority } : {}),
-                    ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
-                  });
+                  // Skeleton-first (same rule as the bulk writer): a
+                  // one-off case lands IN the first seeded row before
+                  // any new row is appended.
+                  const existing = await fetchTestCases(found.flow.id);
+                  const target = skeletonRowsOf(existing)[0];
+                  if (target) {
+                    await updateTestCaseMutation.mutateAsync({
+                      id: target.id,
+                      featureId: found.flow.featureId,
+                      flowId: found.flow.id,
+                      status: (target.status ?? "untested") as TestCase["status"],
+                      title: input.title,
+                      ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                      ...(input.expectedResult !== undefined
+                        ? { expectedResult: input.expectedResult }
+                        : {}),
+                      ...(input.priority ? { priority: input.priority } : {}),
+                      ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
+                    });
+                  } else {
+                    await addTestCaseMutation.mutateAsync({
+                      featureId: found.flow.featureId,
+                      flowId: found.flow.id,
+                      title: input.title,
+                      ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                      ...(input.expectedResult !== undefined
+                        ? { expectedResult: input.expectedResult }
+                        : {}),
+                      ...(input.priority ? { priority: input.priority } : {}),
+                      ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
+                    });
+                  }
                   return { title: input.title, flowName: found.flow.name };
                 }
               : undefined,
@@ -1231,24 +1270,52 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             // status. Observed live: left to its own discipline, the model
             // kept summarizing the run into a handful of cases instead of
             // writing each edge/worst case separately.
+            //
+            // SKELETON-FIRST IS ALSO ENFORCED HERE: the sheet's seeded
+            // rows ("Test case 1..10" / "New test case") are FILLED with
+            // the ledger's first scenarios before a single new row is
+            // inserted. Observed live: the writer appended 20 real rows
+            // under a flow whose 10 empty skeleton rows sat above them —
+            // a junk band the user then had to stare at. New rows are
+            // added ONLY once the skeleton is exhausted.
             writeCases: projectQuery.data
               ? async (input) => {
                   const found = findFlow(input.featureName, input.flowName);
                   if ("error" in found) throw new Error(found.error);
+                  const existing = await fetchTestCases(found.flow.id);
+                  const skeleton = skeletonRowsOf(existing);
                   let written = 0;
+                  let filled = 0;
                   const titles: string[] = [];
                   for (const c of input.cases) {
-                    await addTestCaseMutation.mutateAsync({
-                      featureId: found.flow.featureId,
-                      flowId: found.flow.id,
-                      title: c.title,
-                      ...(c.steps !== undefined ? { steps: c.steps } : {}),
-                      ...(c.expectedResult !== undefined ? { expectedResult: c.expectedResult } : {}),
-                      ...(c.actualResult !== undefined ? { actualResult: c.actualResult } : {}),
-                      ...(c.status ? { status: c.status } : {}),
-                      ...(c.priority ? { priority: c.priority } : {}),
-                      ...(c.tags && c.tags.length > 0 ? { tags: c.tags } : {}),
-                    });
+                    const target = skeleton[filled];
+                    if (target) {
+                      await updateTestCaseMutation.mutateAsync({
+                        id: target.id,
+                        featureId: found.flow.featureId,
+                        flowId: found.flow.id,
+                        status: (c.status ?? target.status ?? "untested") as TestCase["status"],
+                        title: c.title,
+                        ...(c.steps !== undefined ? { steps: c.steps } : {}),
+                        ...(c.expectedResult !== undefined ? { expectedResult: c.expectedResult } : {}),
+                        ...(c.actualResult !== undefined ? { actualResult: c.actualResult } : {}),
+                        ...(c.priority ? { priority: c.priority } : {}),
+                        ...(c.tags && c.tags.length > 0 ? { tags: c.tags } : {}),
+                      });
+                      filled += 1;
+                    } else {
+                      await addTestCaseMutation.mutateAsync({
+                        featureId: found.flow.featureId,
+                        flowId: found.flow.id,
+                        title: c.title,
+                        ...(c.steps !== undefined ? { steps: c.steps } : {}),
+                        ...(c.expectedResult !== undefined ? { expectedResult: c.expectedResult } : {}),
+                        ...(c.actualResult !== undefined ? { actualResult: c.actualResult } : {}),
+                        ...(c.status ? { status: c.status } : {}),
+                        ...(c.priority ? { priority: c.priority } : {}),
+                        ...(c.tags && c.tags.length > 0 ? { tags: c.tags } : {}),
+                      });
+                    }
                     written += 1;
                     titles.push(c.title);
                   }
@@ -1256,6 +1323,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                   await refreshFeatureFlows(found.feature.id);
                   return {
                     written,
+                    filled,
                     flowName: found.flow.name,
                     featureName: found.feature.name,
                     titles,

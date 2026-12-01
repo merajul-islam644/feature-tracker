@@ -133,7 +133,7 @@ export type WorkbenchAiDeps = {
       priority?: "low" | "medium" | "high";
       tags?: string[];
     }[];
-  }) => Promise<{ written: number; flowName: string; featureName: string; titles: string[] }>;
+  }) => Promise<{ written: number; filled: number; flowName: string; featureName: string; titles: string[] }>;
   /** Edit a test case — pass ONLY the fields to change; unresolved
    *  required echoes (status/title) are filled from the current row. */
   editCase?: (input: {
@@ -408,7 +408,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "lattice_write_cases",
     description:
-      "BULK-CREATE test cases under one FLOW of the HOST Lattice project — the standard way to document a test run. Pass featureName + flowName and a cases array where EVERY scenario is its own entry; the tool writes ONE registry row per scenario (guaranteed row-per-scenario — the loop runs in code, not in the model), each with its own steps, expectedResult, priority, category tag and, for already-executed scenarios, status + actualResult. New/never-run scenarios leave status unset (defaults to \"untested\"). Read the flow first (lattice_read_cases) to reuse instead of duplicating. Registry-only — never code.",
+      "BULK-CREATE test cases under one FLOW of the HOST Lattice project — the standard way to document a test run. Pass featureName + flowName and a cases array where EVERY scenario is its own entry; the tool writes ONE registry row per scenario (guaranteed row-per-scenario — the loop runs in code, not in the model), each with its own steps, expectedResult, priority, category tag and, for already-executed scenarios, status + actualResult. The flow's seeded skeleton rows (Test case 1..10 / New test case) are FILLED with the first scenarios before any new row is added — never worry about them, the tool handles it. New/never-run scenarios leave status unset (defaults to \"untested\"). Read the flow first (lattice_read_cases) to reuse instead of duplicating. Registry-only — never code.",
     input_schema: {
       type: "object",
       properties: {
@@ -927,8 +927,12 @@ async function executeTool(
           return "Error: every entry in cases needs a non-empty title.";
         }
         const result = await deps.writeCases({ featureName, flowName, cases });
+        const filledNote =
+          result.filled > 0
+            ? ` (${result.filled} filled the flow's seeded skeleton rows — no extra empty rows were added)`
+            : "";
         return clip(
-          `WROTE ${result.written} individual test cases under feature "${result.featureName}" / flow "${result.flowName}" — one registry row per scenario:\n${result.titles
+          `WROTE ${result.written} individual test cases under feature "${result.featureName}" / flow "${result.flowName}" — one registry row per scenario${filledNote}:\n${result.titles
             .map((title, index) => `${index + 1}. ${title}`)
             .join("\n")}`,
           RESULT_CAP,
