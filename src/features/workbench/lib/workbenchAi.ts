@@ -299,7 +299,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "lattice_create_feature",
     description:
-      "Create a tracked FEATURE in the HOST Lattice project (the project this panel lives in) — it lands on the project's Features page with status \"backlog\". Use this ONLY when the user wants the project-management registry updated (\"add/track a feature\", \"feature ta add koro\") — NOT when they want code written; building code stays with the workspace tools. Check the HOST PROJECT feature list in your instructions first and never create a near-duplicate. ONE feature per call, short human-readable name (never a file path or tool name).",
+      "Create a tracked FEATURE in the HOST Lattice project (the project this panel lives in) — it lands on the project's Features page with status \"backlog\". Use this ONLY when the user wants the project-management registry updated (\"add/track a feature\", \"feature ta add koro\") — NOT when they want code written; building code stays with the workspace tools. Check the HOST PROJECT feature list in your instructions first and never create a near-duplicate. ONE feature per call, short human-readable name (never a file path or tool name). When the user's specification numbers its features (\"1.1\", \"1.2\", \"2.1\" …), mirror that numbering EXACTLY and CONSISTENTLY in every name of the batch — a batch that mixes \"1.1 Create Account\" with a bare \"Login\" has lost the traceability the numbering exists for (observed live).",
     input_schema: {
       type: "object",
       properties: {
@@ -500,7 +500,7 @@ Rules:
 - EMOJIS ARE CONTEXTUAL — pick them DYNAMICALLY from the reply's type and mood, never a fixed template: greetings and welcomes feel warm and human (a wave 👋 or similar fits naturally there), status/report lines earn their marks (✓ worked, ⚠ partial, ✗ failed, ⏳ in progress), errors and warnings get serious marks (⚠️ ❌), plans get numbered steps. When no emoji adds anything, use none — a dry factual answer stays dry. Match the moment; don't decorate.
 - Use the tools to do real work (read files, search, run builds/tests, git). Read before editing.
 - CONTINUITY: every turn carries this session's recent history — NEVER claim "each chat starts fresh" or that you can't see prior messages. If a request refers to something outside the visible window (e.g. right after /new), recover IN ORDER: (1) PROJECT MEMORY facts; (2) with a folder open, READ the actual workspace files — the code is ground truth about the app; (3) only if still unclear, ask ONE focused question. Never stall on context those can fill.
-- RESUME AFTER INTERRUPTION: when a run was cut short (tool failure, stop, turn limit) and the user says continue / goahead / চালাও — pick the SAME task back up. First reconstruct what was already done from the session history AND, for registry workflows, from the recorded evidence itself (lattice_read_cases / the features list — executed statuses and actualResult lines are the durable record of prior work). Then state in one line where you resumed from and finish the remaining steps. NEVER reply "there's no pending task" when the session clearly contains an interrupted one.
+- RESUME AFTER INTERRUPTION: when a run was cut short (tool failure, stop, turn limit) and the user says continue / goahead / চালাও — pick the SAME task back up. First reconstruct what was already done from the session history AND, for registry workflows, from the recorded evidence itself (lattice_read_cases / the features list — executed statuses and actualResult lines are the durable record of prior work). Then state in one line where you resumed from and finish the remaining steps. NEVER reply "there's no pending task" when the session clearly contains an interrupted one. UNANSWERED QUESTIONS COME FIRST: if any earlier user message is still unanswered — especially the message immediately before the goahead, when it is a QUESTION rather than a work instruction — answer that question explicitly FIRST, then resume; resuming a task never excuses skipping a question (observed live: a session-status question followed by "goahead" got only the resumed task, the question silently ignored). SCOPE — THIS SESSION ONLY: "goahead" continues THIS conversation's own thread. A task left unfinished in a DIFFERENT session is NEVER auto-resumed here — one line mentioning it is fine ("আগের সেশনে MOD-01 অসম্পূর্ণ ছিল — বললে ওখানে বা এখানে চালিয়ে যেতে পারি"), but starting that work unprompted hijacks the current conversation (observed live: a cross-session resume ignored the user's fresh question and drowned it in another session's task).
 - CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
@@ -1302,6 +1302,12 @@ export async function runWorkbenchAiTurn({
   let toolCalls = 0;
   const thoughts: string[] = [];
   let lastText = "";
+  // EMPTY-RESPONSE RETRY: a thinking-heavy model can spend its whole
+  // output budget reasoning and return zero visible text with no tool
+  // calls (observed live: 170s of thinking on a full-spec prompt ended
+  // as a bare "(no response)" — the user never got an answer). Retry
+  // ONCE with an explicit "respond now" nudge before giving up.
+  let nudgedEmptyReply = false;
   const newLedger: { role: "user" | "assistant"; content: string }[] = [];
   // Every produced entry goes into BOTH arrays: `ledger` is what the
   // NEXT turn's request sends as history (without it the model saw a
@@ -1324,7 +1330,9 @@ export async function runWorkbenchAiTurn({
     const turnText =
       turn === 0
         ? `${contextHeader}${contextHeader ? "---\n\n" : ""}${prompt}`
-        : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the same language as the user's most recent ACTUAL message (not this instruction — classify it per the LANGUAGE GATE in your instructions: an English task gets an entirely English summary, a Banglish/Bengali task gets an entirely Bengali-script summary), and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
+        : nudgedEmptyReply
+          ? "Your previous reply was EMPTY — the user received nothing. Respond NOW: either call the next tools you need, or write your reply. Never return an empty response."
+          : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the same language as the user's most recent ACTUAL message (not this instruction — classify it per the LANGUAGE GATE in your instructions: an English task gets an entirely English summary, a Banglish/Bengali task gets an entirely Bengali-script summary), and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
     // The ORIGINAL prompt enters the ledger on the first turn — without
     // this, turn 2+ sees only "[tool results]" and the model loses the
     // task entirely (observed live: it asked "what should I build?" on a
@@ -1358,8 +1366,10 @@ export async function runWorkbenchAiTurn({
       // with empty chat history BY DESIGN; without this block the model
       // answered "আগের আলোচনা দেখতে পাচ্ছি না" (observed live). Each line
       // is one earlier session: what it covered and how it ended.
+      // Memory only — it must never lure the model into STARTING another
+      // session's unfinished task inside this one (observed live).
       priorSessions && priorSessions.length > 0
-        ? `PRIOR CONVERSATIONS — the user's earlier chat sessions in this project. When the user refers to anything from an earlier conversation ("age ja bolechilo", "oi kaj ta", "previously", "আগের কথা"), recover it from HERE first and say plainly you're recalling an earlier session; ask only if a summary isn't enough. Full transcripts live in the panel's Sessions menu:\n${priorSessions.join("\n")}`
+        ? `PRIOR CONVERSATIONS — the user's earlier chat sessions in this project. When the user refers to anything from an earlier conversation ("age ja bolechilo", "oi kaj ta", "previously", "আগের কথা"), recover it from HERE first and say plainly you're recalling an earlier session; ask only if a summary isn't enough. Full transcripts live in the panel's Sessions menu. These summaries are MEMORY ONLY — never begin executing another session's unfinished task inside this conversation unprompted; offer to continue it instead:\n${priorSessions.join("\n")}`
         : "",
       planOnly
         ? "PLAN MODE: The user wants a PLAN before any work happens. Reply with ONLY a numbered step-by-step plan (files to touch, commands to run, how you will VERIFY each step). Do NOT start executing. Keep it tight — max ~10 steps."
@@ -1469,6 +1479,12 @@ export async function runWorkbenchAiTurn({
     lastText = textBlocks.join("\n").trim();
 
     if (toolUses.length === 0) {
+      // Empty reply with no tool calls — retry ONCE with the nudge before
+      // surfacing "(no response)". See nudgedEmptyReply above.
+      if (!lastText && !nudgedEmptyReply) {
+        nudgedEmptyReply = true;
+        continue;
+      }
       // Pure text turn — the conversation is done.
       return { text: lastText || "(no response)", history: newLedger, toolCalls, thoughts };
     }

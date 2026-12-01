@@ -64,6 +64,7 @@ import {
   useAiSessionsQuery,
   useCreateFeature,
   useCreateFlow,
+  useDeleteAiSession,
   useDeleteFeature,
   useDeleteFlow,
   useDeleteTestCase,
@@ -92,8 +93,10 @@ import {
 import type { AiProposal } from "../state/workbenchStore";
 import {
   deleteSession,
+  loadOpenTabs,
   loadSessions,
   newSessionId,
+  saveOpenTabs,
   saveSessions,
   titleFromPrompt,
   upsertSession,
@@ -409,6 +412,16 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  clobber the persisted values before the restore effect reads them
    *  (that race reset the approval mode to Manual on every reload). */
   const restoredRef = useRef(false);
+  /** STATE mirror of restoredRef — persist effects guard on this so they
+   *  never fire with the component's INITIAL state on the mount commit:
+   *  restoredRef flips true inside the restore effect in the SAME commit,
+   *  so a guard on the ref let the tab-persist effect run with
+   *  openTabs=[] and a fresh sessionId — writing an empty strip over the
+   *  saved one and collapsing every open tab to one (observed live via
+   *  an instrumented localStorage.setItem stack). A state flip lands in
+   *  the NEXT commit, after the restore's setStates, so the persist
+   *  effects always see the restored values. */
+  const [sessionsRestored, setSessionsRestored] = useState(false);
   /** The approval mode loaded from storage on restore. Saves are skipped
    *  while the state still equals it — a stale re-run of the save effect
    *  (StrictMode remount, project switch) must never write the
@@ -480,6 +493,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   // the OPEN session is never clobbered from the cloud while busy);
   // cloud writes are debounced mirrors of every persisted change.
   const saveAiSessionMutation = useSaveAiSession();
+  const deleteAiSessionMutation = useDeleteAiSession();
+  const deleteAiSessionRef = useRef(deleteAiSessionMutation);
+  deleteAiSessionRef.current = deleteAiSessionMutation;
   const cloudSessionsQuery = useAiSessionsQuery(userId, projectId, restoredRef.current);
   const cloudSaveTimerRef = useRef<number | null>(null);
   const saveAiSessionRef = useRef(saveAiSessionMutation);
@@ -652,6 +668,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   useEffect(() => {
     if (!projectId) return;
     restoredRef.current = true;
+    setSessionsRestored(true);
     const saved = loadSessions(projectId);
     setSessions(saved);
     // Memory, skills and plan state are per-project too — a stale
@@ -668,13 +685,27 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     setApprovalMode(loadedApproval);
     if (saved.length > 0) {
       const last = saved[0];
-      setSessionId(last.id);
-      // Strip legacy welcome husks — sessions saved by older builds carry
-      // one as their first entry and it must never render as a bubble.
-      setEntries(stripLegacyHusk(sealEntries(last.entries)));
-      setHistory(last.history);
-      setCreatedAt(last.createdAt || Date.now());
-      setOpenTabs([{ id: last.id, title: last.title }]);
+      // Restore the FULL open-tab strip — refresh used to collapse it to
+      // a single tab (live-observed). Saved tab ids resolve against the
+      // stored sessions (deleted ones drop out); the saved ACTIVE id
+      // wins over "newest" when it still exists.
+      const byId = new Map(saved.map((session) => [session.id, session]));
+      const tabState = loadOpenTabs(projectId);
+      const restoredTabs = tabState.ids
+        .map((id) => byId.get(id))
+        .filter((session): session is AiSession => Boolean(session))
+        .map((session) => ({ id: session.id, title: session.title }));
+      if (!restoredTabs.some((tab) => tab.id === last.id)) {
+        restoredTabs.unshift({ id: last.id, title: last.title });
+      }
+      const activeId =
+        tabState.activeId && byId.has(tabState.activeId) ? tabState.activeId : last.id;
+      const activeSession = byId.get(activeId) ?? last;
+      setSessionId(activeSession.id);
+      setEntries(stripLegacyHusk(sealEntries(activeSession.entries)));
+      setHistory(activeSession.history);
+      setCreatedAt(activeSession.createdAt || Date.now());
+      setOpenTabs(restoredTabs);
     } else {
       // Fresh project: a brand-new empty chat — never carry the previous
       // project's conversation across the switch.
@@ -768,7 +799,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   }, [cloudSessionsQuery.data, projectId, sessionId]);
 
   useEffect(() => {
-    if (!projectId || !restoredRef.current) return;
+    if (!projectId || !sessionsRestored) return;
     // NEVER persist a welcome-only session — that husk would hijack the
     // next restore (it carried the newest timestamp).
     if (!entries.some((entry) => entry.role === "user")) return;
@@ -795,6 +826,15 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     // history updates while a run streams collapse into one upsert).
     scheduleCloudSave(savedCurrent?.title ?? title);
   }, [projectId, entries, history, sessionId, createdAt]);
+
+  // Persist the open-tab strip on every change (new tab, close, switch,
+  // rename) — restore reads this back after a refresh. Guarded on the
+  // restored STATE (not the ref) so the mount-commit can never write the
+  // component's initial empty strip over the saved one.
+  useEffect(() => {
+    if (!projectId || !sessionsRestored) return;
+    saveOpenTabs(projectId, { ids: openTabs.map((tab) => tab.id), activeId: sessionId });
+  }, [projectId, openTabs, sessionId, sessionsRestored]);
 
   // Flush on unmount (switching sidebar views / navigating mid-run) —
   // the refs carry the latest snapshot past the closure.
@@ -940,6 +980,13 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
 
   function removeSession(id: string): void {
     setSessions(deleteSession(projectId, id));
+    // Cloud copy must go too — otherwise the next mount's cloud-to-mirror
+    // merge resurrects the deleted session (newer-wins sees a cloud row
+    // with no local copy and restores it). Resolved FRESH at delete time
+    // by the composite key — a cached query snapshot can be stale (a
+    // session created after the last fetch has no row in it, and its
+    // cloud delete then silently never fires). Fire-and-forget.
+    if (userId) deleteAiSessionRef.current.mutate({ userId, projectId, sessionId: id });
     // If the removed session held an open tab, close that tab too —
     // closeSessionTab handles the active-tab neighbour switch.
     if (openTabs.some((tab) => tab.id === id)) closeSessionTab(id);
