@@ -61,6 +61,7 @@ import {
   fetchTestCases,
   queryKeys,
   useAddTestCase,
+  useAiSessionsQuery,
   useCreateFeature,
   useCreateFlow,
   useDeleteFeature,
@@ -69,6 +70,7 @@ import {
   useProject,
   useProjectFeatures,
   useProjectFlows,
+  useSaveAiSession,
   useUpdateFeature,
   useUpdateFlow,
   useUpdateTestCase,
@@ -92,6 +94,7 @@ import {
   deleteSession,
   loadSessions,
   newSessionId,
+  saveSessions,
   titleFromPrompt,
   upsertSession,
   type AiHistoryEntry,
@@ -469,6 +472,18 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   const queryClient = useQueryClient();
   const { currentUser } = useAuth();
   const userId = currentUser?.id ?? "";
+  // ── Cloud session mirror (Blocks Data `AiSession`) ──
+  // localStorage stays the working store (instant, offline-safe); the
+  // cloud copy makes a conversation survive browser moves AND the
+  // reload-mid-run case where the restored session's history was stale.
+  // Cloud reads MERGE into the mirror (newer updatedAt wins per session,
+  // the OPEN session is never clobbered from the cloud while busy);
+  // cloud writes are debounced mirrors of every persisted change.
+  const saveAiSessionMutation = useSaveAiSession();
+  const cloudSessionsQuery = useAiSessionsQuery(userId, projectId, restoredRef.current);
+  const cloudSaveTimerRef = useRef<number | null>(null);
+  const saveAiSessionRef = useRef(saveAiSessionMutation);
+  saveAiSessionRef.current = saveAiSessionMutation;
   /** Await the feature-list refetch the mutations' invalidation kicked
    *  off. mutateAsync resolves when the CACHE is invalidated, but the
    *  refetch lands later — observed live, the AI's very next tool call
@@ -594,6 +609,26 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         features: featureNames,
       }
     : undefined;
+  /** Cross-session recall — one digest line per OTHER session, newest
+   *  first, injected into every run's system prompt as PRIOR
+   *  CONVERSATIONS. A fresh chat therefore knows what earlier
+   *  conversations covered without any of their raw history. */
+  const priorSessionDigest = useMemo(
+    () =>
+      sessions
+        .filter((session) => session.id !== sessionId)
+        .filter((session) => session.entries.some((entry) => entry.role === "user"))
+        .slice(0, 12)
+        .map((session) => {
+          const lastAssistant = [...session.entries]
+            .reverse()
+            .find((entry) => entry.role === "assistant");
+          const outcome = (lastAssistant?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
+          const when = new Date(session.updatedAt || session.createdAt).toLocaleDateString();
+          return `• [${when}] "${session.title}"${outcome ? ` → শেষ অবস্থা: ${outcome}` : ""}`;
+        }),
+    [sessions, sessionId],
+  );
   /** Editor-aware context toggle (menu). On by default — Claude-like. */
   const [includeFileContext, setIncludeFileContext] = useState(true);
 
@@ -660,8 +695,77 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     entries,
     history,
     root,
+    userId,
   });
-  saveRef.current = { sessionId, createdAt, entries, history, root };
+  saveRef.current = { sessionId, createdAt, entries, history, root, userId };
+
+  /** Debounced cloud mirror of the ACTIVE session — every persisted
+   *  change reschedules; the timer fires one upsert against the
+   *  latest `saveRef` snapshot. Failure-tolerant by design: the hook's
+   *  error is swallowed here because the localStorage mirror already
+   *  holds the write (cloud is a durability layer, not a gate). */
+  const scheduleCloudSave = (title: string): void => {
+    if (!userId || !projectId) return;
+    if (cloudSaveTimerRef.current !== null) window.clearTimeout(cloudSaveTimerRef.current);
+    cloudSaveTimerRef.current = window.setTimeout(() => {
+      cloudSaveTimerRef.current = null;
+      const snap = saveRef.current;
+      if (!snap.entries.some((entry) => entry.role === "user")) return;
+      const updatedAt = Date.now();
+      saveAiSessionRef.current.mutate({
+        userId: snap.userId,
+        projectId,
+        sessionId: snap.sessionId,
+        title,
+        createdAt: snap.createdAt,
+        updatedAt,
+        dataJson: JSON.stringify({
+          id: snap.sessionId,
+          title,
+          createdAt: snap.createdAt,
+          updatedAt,
+          entries: snap.entries,
+          history: snap.history,
+        }),
+      });
+    }, 2500);
+  };
+
+  // Cloud → mirror merge. When the cloud read lands, sessions NEWER than
+  // their local copy overwrite it — that is what carries a conversation
+  // across browsers/profiles. The OPEN session is skipped (its truth is
+  // the in-memory state, possibly mid-run). Cloud failures are handled
+  // in the hook: the mirror just stays as-is.
+  useEffect(() => {
+    const cloud = cloudSessionsQuery.data;
+    if (!cloud || cloud.length === 0 || !projectId) return;
+    let local = loadSessions(projectId);
+    let changed = false;
+    for (const row of cloud) {
+      if (row.sessionId === sessionId) continue;
+      let parsed: AiSession | null = null;
+      try {
+        parsed = JSON.parse(row.dataJson) as AiSession;
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed.id !== "string" || !Array.isArray(parsed.entries)) continue;
+      const mine = local.find((session) => session.id === parsed!.id);
+      if (!mine || row.updatedAt > mine.updatedAt) {
+        local = [
+          { ...parsed, updatedAt: Math.max(parsed.updatedAt ?? 0, row.updatedAt) },
+          ...local.filter((session) => session.id !== parsed!.id),
+        ];
+        changed = true;
+      }
+    }
+    if (changed) {
+      // Mirror the store's own 20-session cap (aiSessions.MAX_SESSIONS).
+      const capped = local.slice(0, 20);
+      saveSessions(projectId, capped);
+      setSessions(capped);
+    }
+  }, [cloudSessionsQuery.data, projectId, sessionId]);
 
   useEffect(() => {
     if (!projectId || !restoredRef.current) return;
@@ -687,12 +791,15 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         tabs.map((tab) => (tab.id === sessionId ? { ...tab, title: savedCurrent.title } : tab)),
       );
     }
+    // Cloud mirror of the same change (debounced — bursts of entries/
+    // history updates while a run streams collapse into one upsert).
+    scheduleCloudSave(savedCurrent?.title ?? title);
   }, [projectId, entries, history, sessionId, createdAt]);
 
   // Flush on unmount (switching sidebar views / navigating mid-run) —
   // the refs carry the latest snapshot past the closure.
-  const unmountRef = useRef({ projectId, sessionId, createdAt, entries, history, root });
-  unmountRef.current = { projectId, sessionId, createdAt, entries, history, root };
+  const unmountRef = useRef({ projectId, sessionId, createdAt, entries, history, root, userId });
+  unmountRef.current = { projectId, sessionId, createdAt, entries, history, root, userId };
   useEffect(
     () => () => {
       const snap = unmountRef.current;
@@ -708,6 +815,27 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         entries: snap.entries,
         history: snap.history,
       });
+      // Fire-and-forget cloud flush — completes on view switches (the
+      // page stays alive); a hard tab close keeps the debounced write.
+      if (snap.userId) {
+        const updatedAt = Date.now();
+        saveAiSessionRef.current.mutate({
+          userId: snap.userId,
+          projectId: snap.projectId,
+          sessionId: snap.sessionId,
+          title,
+          createdAt: snap.createdAt,
+          updatedAt,
+          dataJson: JSON.stringify({
+            id: snap.sessionId,
+            title,
+            createdAt: snap.createdAt,
+            updatedAt,
+            entries: snap.entries,
+            history: snap.history,
+          }),
+        });
+      }
     },
     [],
   );
@@ -1392,6 +1520,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
           },
           // Project memory rides into the system prompt every turn.
           memory: memory.map((entry) => entry.text),
+          // Prior-conversation digests — cross-session recall. Built from
+          // the sessions store (cloud-merged), so a fresh chat still knows
+          // what every earlier conversation covered.
+          priorSessions: priorSessionDigest,
           planOnly: planPhase,
           noWorkspace: !root,
           project: aiProject,

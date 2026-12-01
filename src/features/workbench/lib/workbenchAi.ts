@@ -1237,6 +1237,7 @@ export async function runWorkbenchAiTurn({
   onTextDelta,
   signal,
   memory,
+  priorSessions,
   planOnly = false,
   noWorkspace = false,
   project,
@@ -1263,6 +1264,10 @@ export async function runWorkbenchAiTurn({
   signal?: AbortSignal;
   /** Persistent project memory — injected into the system prompt. */
   memory?: string[];
+  /** Digests of the user's PREVIOUS chat sessions (other sessions of
+   *  this project) — injected as a system-prompt block so a fresh
+   *  session still knows what earlier conversations covered. */
+  priorSessions?: string[];
   /** PLAN MODE: send NO tools and demand a plan-only answer. The model
    *  then CANNOT call tools (none exist on the wire) — the plan it
    *  returns is mechanically guaranteed to be tool-free, no prompt
@@ -1324,7 +1329,15 @@ export async function runWorkbenchAiTurn({
     // this, turn 2+ sees only "[tool results]" and the model loses the
     // task entirely (observed live: it asked "what should I build?" on a
     // full app-spec prompt).
-    if (turn === 0) ledger.push({ role: "user", content: turnText });
+    //
+    // Recorded via `record()`, not a bare ledger push: newLedger is what
+    // the PANEL persists as session history. A bare push kept the user's
+    // own messages OUT of the persisted history — after a reload the
+    // model saw its old answers but none of the user's questions (and an
+    // interrupted turn left nothing at all), so "ja bolechilam" became
+    // literally unanswerable. Attachments ride inside the prompt text,
+    // so this also preserves attached-file content across reloads.
+    if (turn === 0) record({ role: "user", content: turnText });
     onPhase?.("thinking");
     const systemPrompt = [
       SYSTEM_PROMPT,
@@ -1340,6 +1353,13 @@ export async function runWorkbenchAiTurn({
       // Project memory — durable facts this session must respect.
       memory && memory.length > 0
         ? `PROJECT MEMORY — durable facts about this project and the user. Obey them; never contradict them without asking:\n${memory.join("\n")}`
+        : "",
+      // Prior conversations — cross-session recall. New sessions start
+      // with empty chat history BY DESIGN; without this block the model
+      // answered "আগের আলোচনা দেখতে পাচ্ছি না" (observed live). Each line
+      // is one earlier session: what it covered and how it ended.
+      priorSessions && priorSessions.length > 0
+        ? `PRIOR CONVERSATIONS — the user's earlier chat sessions in this project. When the user refers to anything from an earlier conversation ("age ja bolechilo", "oi kaj ta", "previously", "আগের কথা"), recover it from HERE first and say plainly you're recalling an earlier session; ask only if a summary isn't enough. Full transcripts live in the panel's Sessions menu:\n${priorSessions.join("\n")}`
         : "",
       planOnly
         ? "PLAN MODE: The user wants a PLAN before any work happens. Reply with ONLY a numbered step-by-step plan (files to touch, commands to run, how you will VERIFY each step). Do NOT start executing. Keep it tight — max ~10 steps."

@@ -2277,6 +2277,24 @@ export const userNotesCollection = blocksClient.data.collection<CloudUserNote>("
   fields: ["userId", "padType", "rowsJson", "updatedAt", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
 });
 
+// Per-user AI chat session snapshots (the embedded workbench AI panel).
+// `userId` + `projectId` + `sessionId` MUST be selected: the read filters
+// on all three and the upsert echoes them on PATCH (all requiredOn:
+// "Both"). `dataJson` carries the whole session snapshot as one string.
+export type CloudAiSession = {
+  ItemId?: string;
+  userId?: string;
+  projectId?: string;
+  sessionId?: string;
+  title?: string;
+  dataJson?: string;
+  updatedAt?: string;
+  CreatedDate?: string;
+};
+export const aiSessionsCollection = blocksClient.data.collection<CloudAiSession>("AiSession", {
+  fields: ["userId", "projectId", "sessionId", "title", "dataJson", "updatedAt", "CreatedDate"],
+});
+
 // `blx_PlaywrightScripts` carries every filter field in the selector —
 // gateway rule per the "blocks-data filter+fields" memory: an unselected
 // column is silently dropped from the response AND from any filter the

@@ -49,6 +49,7 @@ import {
   userPreferencesCollection,
   hiddenAnnouncementsCollection,
   userNotesCollection,
+  aiSessionsCollection,
   mailMessagesCollection,
   toAnnouncement,
   toCallSignal,
@@ -91,6 +92,7 @@ import {
   type CloudSecretBinding,
   type CloudTestCase,
   type CloudUserAiConfig,
+  type CloudAiSession,
   type CloudUserAvatarConfig,
   type CloudUserNote,
   type CloudUserPreference,
@@ -490,6 +492,10 @@ export const queryKeys = {
   // text pad and excel pad caches never collide.
   userNote: (userId: string, padType: string) =>
     ["user-note", userId, padType] as const,
+  // Per-(user, project) AI chat session snapshots — the whole list is
+  // one cache entry; the upsert invalidates it wholesale.
+  aiSessions: (userId: string, projectId: string) =>
+    ["ai-sessions", userId, projectId] as const,
   // The `/mail` mailbox, keyed per-user. The Sent folder extends this
   // key with a "sent" segment, so one invalidate on the base key
   // refetches both folders.
@@ -7249,6 +7255,95 @@ export function useSaveUserNote(): UseMutationResult<
       qc.invalidateQueries({
         queryKey: queryKeys.userNote(userId, row.padType),
       });
+    },
+  });
+}
+
+// --- AI chat session snapshots (per user + project) -----------------------
+//
+// The embedded AI panel keeps its sessions in localStorage
+// (`aiSessions.ts`); these hooks give that store a CLOUD copy so a chat
+// survives a browser move, a cleared profile, and — the live-observed
+// failure — a reload mid-run after which the restored session's model
+// history was unusable. The panel remains the source of truth while it
+// is open: cloud reads MERGE into the mirror (newer wins per session),
+// cloud writes are debounced mirrors of the same snapshot. When the
+// cloud fails (schema not pushed to this tenant yet, offline, …) the
+// mirror quietly stays authoritative — same deployment-gap policy as
+// UserNote.
+
+export interface CloudAiSessionSnapshot {
+  sessionId: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  /** Full panel session snapshot: { id, title, createdAt, updatedAt, entries, history }. */
+  dataJson: string;
+}
+
+/** All cloud session rows for (user, project), newest write first. */
+export function useAiSessionsQuery(
+  userId: string,
+  projectId: string,
+  enabled: boolean,
+): UseQueryResult<CloudAiSessionSnapshot[]> {
+  return useQuery({
+    queryKey: queryKeys.aiSessions(userId, projectId),
+    enabled: enabled && Boolean(userId) && Boolean(projectId),
+    // The panel merges this into its localStorage mirror once per mount;
+    // background refetches would fight the panel's own writes.
+    staleTime: Infinity,
+    gcTime: 0,
+    retry: false,
+    queryFn: async () => {
+      const raw = await aiSessionsCollection.list({
+        filter: { userId, projectId },
+        pageNo: 1,
+        pageSize: 100,
+      });
+      return unwrapPaged<CloudAiSession>(raw).items
+        .filter((row) => typeof row.dataJson === "string" && row.dataJson.length > 0)
+        .map((row) => ({
+          sessionId: String(row.sessionId ?? ""),
+          title: String(row.title ?? "New chat"),
+          createdAt: Date.parse(String(row.CreatedDate ?? "")) || 0,
+          updatedAt: Date.parse(String(row.updatedAt ?? "")) || 0,
+          dataJson: String(row.dataJson),
+        }));
+    },
+  });
+}
+
+/** Upsert one session snapshot (create on first save, PATCH after). */
+export function useSaveAiSession(): UseMutationResult<
+  void,
+  Error,
+  CloudAiSessionSnapshot & { userId: string; projectId: string }
+> {
+  return useMutation({
+    mutationFn: async (input) => {
+      if (!input.userId || !input.projectId || !input.sessionId) {
+        throw new Error("AI session save requires userId, projectId and sessionId.");
+      }
+      const listRaw = await aiSessionsCollection.list({
+        filter: { userId: input.userId, projectId: input.projectId, sessionId: input.sessionId },
+        pageNo: 1,
+        pageSize: 1,
+      });
+      const existing = unwrapPaged<CloudAiSession>(listRaw).items[0];
+      const fields = {
+        userId: input.userId,
+        projectId: input.projectId,
+        sessionId: input.sessionId,
+        title: input.title,
+        dataJson: input.dataJson,
+        updatedAt: new Date().toISOString(),
+      };
+      if (existing) {
+        await aiSessionsCollection.update(String(existing.ItemId), fields);
+      } else {
+        await aiSessionsCollection.create(fields);
+      }
     },
   });
 }
