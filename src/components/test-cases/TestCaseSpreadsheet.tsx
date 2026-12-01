@@ -73,6 +73,18 @@ const COLUMN_PLACEHOLDER: Record<string, string> = {
   actualResult: "Click to edit actual result",
 };
 
+// Titles the app itself seeds — `Test case 1..10` for the skeleton
+// rows, `New test case` for inserted rows. The Blocks API rejects an
+// empty `title` on insert (`VALIDATION_ERROR: Field 'title' is
+// required`), so these stand-ins exist purely to satisfy the schema;
+// the UI treats them as "no title yet" and renders the same muted
+// `Click to edit title` placeholder as an empty cell. A user who
+// genuinely types one of these exact strings loses nothing — the
+// stored value is untouched, only the idle rendering changes.
+const PLACEHOLDER_TITLE_PATTERN = /^(Test case \d+|New test case)$/;
+const isPlaceholderTitle = (title: string): boolean =>
+  title.trim() === "" || PLACEHOLDER_TITLE_PATTERN.test(title.trim());
+
 interface TestCaseSpreadsheetProps {
   /** Owning flow id — required, the spreadsheet renders nothing without it. */
   flowId: string;
@@ -259,7 +271,11 @@ export function TestCaseSpreadsheet({
 
   const beginEdit = (rowId: string, columnId: string, value: string) => {
     setEditingCell(`${rowId}:${columnId}`);
-    setDraft(value);
+    // A seeded default title ("Test case 3" / "New test case") starts
+    // the edit EMPTY — the input's own `Click to edit title` hint
+    // shows and the user types a real title; the stored default is
+    // never pre-filled for them to backspace over.
+    setDraft(columnId === "title" && isPlaceholderTitle(value) ? "" : value);
   };
 
   const commitEdit = (row: TestCase, columnId: string) => {
@@ -288,9 +304,13 @@ export function TestCaseSpreadsheet({
     setDraft("");
     if (!next || Object.keys(next).length === 0) return;
     // Title is required in the schema — refuse to save an empty title
-    // and toast so the user knows the row wasn't updated.
+    // and toast so the user knows the row wasn't updated. Exception:
+    // an empty commit on a placeholder-titled row is a plain exit —
+    // the user opened the cell and clicked away without typing, so
+    // the stored default stays and the placeholder keeps rendering;
+    // toasting an error for that would just scold a no-op.
     if (columnId === "title" && trimmed.length === 0) {
-      toast.error("Title can't be empty.");
+      if (!isPlaceholderTitle(row.title)) toast.error("Title can't be empty.");
       return;
     }
     // The four `requiredOn: "Both"` fields (`featureId`, `flowId`,
@@ -832,6 +852,12 @@ function EditableCell({
             ? row.actualResult
             : "";
 
+  // A title that is one of the app's seeded stand-ins renders exactly
+  // like an empty cell: the muted italic `Click to edit title` hint
+  // instead of the literal `Test case 3` / `New test case` the schema
+  // forced us to store. All other columns keep the plain empty check.
+  const isPlaceholderCell = columnId === "title" && isPlaceholderTitle(row.title);
+
   // Per-column placeholder copy. Used in two places: as the
   // read-only "this is an editable empty cell" hint when the cell
   // has no value, and as the HTML `placeholder` attribute on the
@@ -924,7 +950,7 @@ function EditableCell({
         // block below won't render in read-only mode anyway.
         "group/cell border-b border-border px-3 py-2 align-top text-sm text-foreground",
         !readOnly && "cursor-text",
-        !value && "text-muted-foreground italic",
+        (isPlaceholderCell || !value) && "text-muted-foreground italic",
         className,
       )}
       // Read-only viewers can't open an inline editor from this cell —
@@ -947,7 +973,7 @@ function EditableCell({
     >
       <div className="flex items-start gap-2">
         <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
-          {value ? value : placeholder}
+          {isPlaceholderCell ? placeholder : value ? value : placeholder}
         </span>
         {/* Cell-level kebab is hidden in read-only mode — Insert
             Above / Insert Below / Rename / Delete are all mutating
