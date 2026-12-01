@@ -24,6 +24,8 @@ cert/
 npm-cache/
 server/
 prompt/
+# QA run evidence — screenshots the runner bridge saves during AI testing runs
+qa-evidence/
 
 # Root-level debug screenshots and ad-hoc state dumps from local sessions
 /*.png
