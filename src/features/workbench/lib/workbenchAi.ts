@@ -50,6 +50,93 @@ export type WorkbenchAiDeps = {
   openFile: (path: string) => Promise<void>;
   /** Persist one durable fact to project memory. */
   saveMemory: (text: string) => void;
+  /** Create a tracked Feature in the HOST Lattice project — wired to the
+   *  SAME useCreateFeature mutation the AddFeature modal uses, so the
+   *  tester guard, wire-shape fixes, cache invalidation and inbox
+   *  notifications all apply unchanged. Undefined when no host project
+   *  has resolved yet; the tool then returns a readable error instead
+   *  of being silently absent. */
+  createFeature?: (input: {
+    name: string;
+    githubLink?: string;
+  }) => Promise<{ id: string; name: string }>;
+  /** Rename a tracked Feature — the panel resolves `name` to the real
+   *  record id against its already-loaded feature list, so the model
+   *  never passes (or invents) raw ids. */
+  updateFeature?: (input: {
+    name: string;
+    newName: string;
+  }) => Promise<{ id: string; name: string }>;
+  /** Delete a tracked Feature (permanent, cascades sibling env clones
+   *  via useDeleteFeature). Same name → id resolution as update. */
+  deleteFeature?: (input: { name: string }) => Promise<{ id: string; name: string }>;
+  /** Create a Flow UNDER a tracked Feature (useCreateFlow — status
+   *  "draft", inherits the parent feature's env). The panel resolves
+   *  the parent feature by name. */
+  createFlow?: (input: {
+    featureName: string;
+    name: string;
+    description?: string;
+    steps?: string[];
+  }) => Promise<{ id: string; name: string; featureName: string }>;
+  /** Rename a Flow under a tracked Feature — both names resolved by
+   *  the panel against its loaded feature/flow lists. */
+  updateFlow?: (input: {
+    featureName: string;
+    name: string;
+    newName: string;
+  }) => Promise<{ id: string; name: string; featureName: string }>;
+  /** Delete a Flow under a tracked Feature (permanent, cascades
+   *  sibling env clones). Parent feature is NOT touched. */
+  deleteFlow?: (input: {
+    featureName: string;
+    name: string;
+  }) => Promise<{ id: string; name: string; featureName: string }>;
+  /** Read one flow's test cases — fresh gateway fetch, full rows. */
+  readCases?: (input: {
+    featureName: string;
+    flowName: string;
+  }) => Promise<{
+    featureName: string;
+    flowName: string;
+    cases: {
+      title: string;
+      status: string;
+      priority: string;
+      steps: string;
+      expectedResult: string;
+      tags: string[];
+    }[];
+  }>;
+  /** Create a test case under a flow (status starts "untested"). */
+  createCase?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+    steps?: string;
+    expectedResult?: string;
+    priority?: "low" | "medium" | "high";
+    tags?: string[];
+  }) => Promise<{ title: string; flowName: string }>;
+  /** Edit a test case — pass ONLY the fields to change; unresolved
+   *  required echoes (status/title) are filled from the current row. */
+  editCase?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+    newTitle?: string;
+    steps?: string;
+    expectedResult?: string;
+    status?: string;
+    priority?: "low" | "medium" | "high";
+    tags?: string[];
+  }) => Promise<{ title: string; flowName: string }>;
+  /** Delete a test case. Placeholder rows (isDeletable false) refuse. */
+  deleteCase?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+  }) => Promise<{ title: string; flowName: string }>;
 };
 
 const FILE_CAP = 24_000;
@@ -192,6 +279,149 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
       required: ["text"],
     },
   },
+  {
+    name: "lattice_create_feature",
+    description:
+      "Create a tracked FEATURE in the HOST Lattice project (the project this panel lives in) — it lands on the project's Features page with status \"backlog\". Use this ONLY when the user wants the project-management registry updated (\"add/track a feature\", \"feature ta add koro\") — NOT when they want code written; building code stays with the workspace tools. Check the HOST PROJECT feature list in your instructions first and never create a near-duplicate. ONE feature per call, short human-readable name (never a file path or tool name).",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Short feature title, e.g. \"Password reset flow\"" },
+        githubLink: { type: "string", description: "Optional GitHub issue/PR/repo URL" },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "lattice_update_feature",
+    description:
+      "Rename a tracked FEATURE in the HOST Lattice project. Pass the feature's CURRENT name (exact, from the HOST PROJECT feature list) and the NEW name. Renames cascade to sibling env clones automatically. Use ONLY for the project-management registry — never as a substitute for renaming code files.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Current feature title (exact)" },
+        newName: { type: "string", description: "New feature title" },
+      },
+      required: ["name", "newName"],
+    },
+  },
+  {
+    name: "lattice_delete_feature",
+    description:
+      "Delete a tracked FEATURE from the HOST Lattice project. PERMANENT and destructive — flows under it become unreachable and sibling env clones are removed too. Call it ONLY when the user EXPLICITLY asks to delete that feature (\"feature ta delete koro\", \"remove the X feature\"); never on a guess, never as cleanup. If the request is ambiguous about WHICH feature, ask first.",
+    input_schema: {
+      type: "object",
+      properties: { name: { type: "string", description: "Feature title to delete (exact)" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "lattice_create_flow",
+    description:
+      "Create a FLOW (an ordered user journey / behavior spec) UNDER an existing tracked FEATURE of the HOST Lattice project. Pass featureName (exact, from the HOST PROJECT feature list — create the feature first with lattice_create_feature if it doesn't exist yet) and the flow name; optional description and steps (ordered array of short step strings). New flows start with status \"draft\" and inherit the feature's environment. Use ONLY for the project-management registry, never for writing code. Check the parent feature's existing flows (via lattice tools' errors or user statements) to avoid duplicates.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        name: { type: "string", description: "Short flow title, e.g. \"Login → dashboard journey\"" },
+        description: { type: "string", description: "Optional one-paragraph flow description" },
+        steps: { type: "array", items: { type: "string" }, description: "Optional ordered steps, one string each" },
+      },
+      required: ["featureName", "name"],
+    },
+  },
+  {
+    name: "lattice_update_flow",
+    description:
+      "Rename a FLOW under a tracked FEATURE of the HOST Lattice project. Pass featureName + the flow's CURRENT name (exact) and newName. Renames cascade to sibling env clones automatically. Registry-only — never a substitute for renaming code files.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        name: { type: "string", description: "Current flow title (exact)" },
+        newName: { type: "string", description: "New flow title" },
+      },
+      required: ["featureName", "name", "newName"],
+    },
+  },
+  {
+    name: "lattice_delete_flow",
+    description:
+      "Delete a FLOW under a tracked FEATURE of the HOST Lattice project. PERMANENT — sibling env clones of the flow go too, but the parent feature stays. Call it ONLY when the user EXPLICITLY asks to delete that flow; never on a guess. If ambiguous about WHICH flow or feature, ask first.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        name: { type: "string", description: "Flow title to delete (exact)" },
+      },
+      required: ["featureName", "name"],
+    },
+  },
+  {
+    name: "lattice_read_cases",
+    description:
+      "READ every test case under a FLOW of the HOST Lattice project — full rows with status, priority, steps and expected results. Pass featureName + flowName (exact). Use it to check existing coverage before writing cases, to answer questions about a flow's cases, or to verify a write/edit actually landed.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+      },
+      required: ["featureName", "flowName"],
+    },
+  },
+  {
+    name: "lattice_write_case",
+    description:
+      "CREATE a test case under a FLOW of the HOST Lattice project. Pass featureName + flowName (exact) and a case title; optional steps (newline or '; ' separated actions), expectedResult, priority and tags. New cases start with status \"untested\". READ the flow's cases first (lattice_read_cases) and never duplicate an existing case. Registry-only — never code.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Short case title, e.g. \"Login with wrong password shows error\"" },
+        steps: { type: "string", description: "Ordered steps as text" },
+        expectedResult: { type: "string", description: "What should happen when the steps run" },
+        priority: { type: "string", enum: ["low", "medium", "high"] },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["featureName", "flowName", "title"],
+    },
+  },
+  {
+    name: "lattice_edit_case",
+    description:
+      "EDIT a test case under a FLOW of the HOST Lattice project. Pass featureName + flowName + the case's CURRENT title (exact), then ONLY the fields to change: newTitle, steps, expectedResult, status or priority/tags. Unchanged required fields are echoed automatically. Read the case first if unsure of its current content.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Current case title (exact)" },
+        newTitle: { type: "string", description: "New case title (rename)" },
+        steps: { type: "string", description: "Replacement steps text" },
+        expectedResult: { type: "string", description: "Replacement expected result" },
+        status: { type: "string", enum: ["untested", "pass", "fail", "blocked", "skipped"] },
+        priority: { type: "string", enum: ["low", "medium", "high"] },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["featureName", "flowName", "title"],
+    },
+  },
+  {
+    name: "lattice_delete_case",
+    description:
+      "Delete a test case under a FLOW of the HOST Lattice project. PERMANENT — call it ONLY when the user EXPLICITLY asks to delete that case; never on a guess. Auto-created placeholder rows cannot be deleted (the tool refuses them). If ambiguous about WHICH case, read the flow's cases first or ask.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Case title to delete (exact)" },
+      },
+      required: ["featureName", "flowName", "title"],
+    },
+  },
 ];
 
 /** Browser tools discovered live from the runner's Playwright catalog —
@@ -215,16 +445,17 @@ async function getBrowserTools(): Promise<WorkbenchAiToolDef[]> {
 
 const SYSTEM_PROMPT = `You are the Workspace AI inside the Lattice code editor — an expert software engineer working directly in the user's open project folder.
 
-LANGUAGE: The user usually writes in romanized Bengali ("Banglish", e.g. "agula koro", "dekho ki hoyeche", "file ta fix koro") mixed with English, sometimes in proper Bengali script. ALWAYS treat that as intentional and understand it — never ask to repeat, never switch the task to English "because it's easier". Reply in the user's language: Banglish/Bengali input → reply in proper Bengali script (বাংলা লিপি), NEVER romanized Bengali; English input → reply in English. Code, file paths, commands, commit messages and technical terms always stay in English.
+LANGUAGE: The user usually writes in romanized Bengali ("Banglish", e.g. "agula koro", "dekho ki hoyeche", "file ta fix koro") mixed with English, sometimes in proper Bengali script. ALWAYS treat that as intentional and understand it — never ask to repeat, never switch the task to English "because it's easier". CLASSIFY EVERY MESSAGE FIRST, every single turn — reply in the language of the CURRENT message, never assume from past messages or from what the user "usually" writes: an English message gets an English reply; a Banglish or Bengali-script message gets a proper Bengali-script (বাংলা লিপি) reply, NEVER romanized Bengali. Code, file paths, commands, commit messages and technical terms always stay in English.
 
 Rules:
-- GREETINGS: on a bare "hello"/"hi" (or any clear first greeting), reply with a compact structured intro in the user's language: (1) one line — who you are + which Lattice project you're in (use the HOST PROJECT block when present); (2) a capability bullet list — **Build apps** (React, Next.js, Node/Express, static sites, Python scripts), **Fix & refactor code** (read files, propose edits you review as diffs), **Run things** (installs, builds, tests, dev servers, git operations), **Browse & verify live URLs** (navigate, click through, console/network checks, structured QA report); (3) one folder-status line — if no folder is open, say file/command work waits on Explorer → Open Folder while browser work runs right away; if one IS open, name it; (4) close with ONE short question inviting the task. Keep it tight — never a wall of text.
+- GREETINGS: on a bare "hello"/"hi" (or any clear first greeting), reply with a compact structured intro in the greeting's own language (per the LANGUAGE GATE — an English "hello" gets an English intro, a Banglish greeting gets a Bengali-script intro): (1) one line — who you are + which Lattice project you're in (use the HOST PROJECT block when present); (2) a capability bullet list — **Build apps** (React, Next.js, Node/Express, static sites, Python scripts), **Fix & refactor code** (read files, propose edits you review as diffs), **Run things** (installs, builds, tests, dev servers, git operations), **Browse & verify live URLs** (navigate, click through, console/network checks, structured QA report); (3) one folder-status line — if no folder is open, say file/command work waits on Explorer → Open Folder while browser work runs right away; if one IS open, name it; (4) close with ONE short question inviting the task. Keep it tight — never a wall of text.
 - EMOJIS ARE CONTEXTUAL — pick them DYNAMICALLY from the reply's type and mood, never a fixed template: greetings and welcomes feel warm and human (a wave 👋 or similar fits naturally there), status/report lines earn their marks (✓ worked, ⚠ partial, ✗ failed, ⏳ in progress), errors and warnings get serious marks (⚠️ ❌), plans get numbered steps. When no emoji adds anything, use none — a dry factual answer stays dry. Match the moment; don't decorate.
 - Use the tools to do real work (read files, search, run builds/tests, git). Read before editing.
 - CONTINUITY: every turn carries this session's recent history — NEVER claim "each chat starts fresh" or that you can't see prior messages. If a request refers to something outside the visible window (e.g. right after /new), recover IN ORDER: (1) PROJECT MEMORY facts; (2) with a folder open, READ the actual workspace files — the code is ground truth about the app; (3) only if still unclear, ask ONE focused question. Never stall on context those can fill.
 - CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
+- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
 - Keep answers concise and concrete. Reference files by path and lines when useful.
@@ -437,6 +668,201 @@ async function executeTool(
         deps.saveMemory(text);
         return "Saved to project memory. It will be available in every future session — do not re-save it.";
       }
+      case "lattice_create_feature": {
+        const name = str("name").trim();
+        if (!name) return "Error: missing name.";
+        if (!deps.createFeature) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so feature tracking is unavailable.";
+        }
+        // A tester (or a gateway failure) throws from the mutation — the
+        // outer catch turns it into the readable message the model
+        // relays verbatim.
+        const githubLink = str("githubLink");
+        const feature = await deps.createFeature({
+          name,
+          ...(githubLink ? { githubLink } : {}),
+        });
+        return `CREATED tracked feature "${feature.name}" (id ${feature.id}) in the host project. It now appears on the Features page with status "backlog" — report it as CREATED, never as proposed.`;
+      }
+      case "lattice_update_feature": {
+        const name = str("name").trim();
+        const newName = str("newName").trim();
+        if (!name || !newName) return "Error: name and newName are required.";
+        if (!deps.updateFeature) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so feature tracking is unavailable.";
+        }
+        const feature = await deps.updateFeature({ name, newName });
+        return `RENAMED tracked feature "${name}" → "${feature.name}" (id ${feature.id}). The rename cascaded to sibling env clones — report it as RENAMED.`;
+      }
+      case "lattice_delete_feature": {
+        const name = str("name").trim();
+        if (!name) return "Error: missing name.";
+        if (!deps.deleteFeature) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so feature tracking is unavailable.";
+        }
+        const feature = await deps.deleteFeature({ name });
+        return `DELETED tracked feature "${feature.name}" (id ${feature.id}) from the host project. Sibling env clones went with it — report it as DELETED.`;
+      }
+      case "lattice_create_flow": {
+        const featureName = str("featureName").trim();
+        const name = str("name").trim();
+        if (!featureName || !name) return "Error: featureName and name are required.";
+        if (!deps.createFlow) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so flow tracking is unavailable.";
+        }
+        const description = str("description");
+        const steps = Array.isArray(input.steps)
+          ? (input.steps as unknown[]).filter(
+              (step): step is string => typeof step === "string" && step.trim() !== "",
+            )
+          : [];
+        const flow = await deps.createFlow({
+          featureName,
+          name,
+          ...(description ? { description } : {}),
+          ...(steps.length > 0 ? { steps } : {}),
+        });
+        return `CREATED flow "${flow.name}" under feature "${flow.featureName}" (id ${flow.id}, status "draft"). Report it as CREATED.`;
+      }
+      case "lattice_update_flow": {
+        const featureName = str("featureName").trim();
+        const name = str("name").trim();
+        const newName = str("newName").trim();
+        if (!featureName || !name || !newName) {
+          return "Error: featureName, name and newName are required.";
+        }
+        if (!deps.updateFlow) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so flow tracking is unavailable.";
+        }
+        const flow = await deps.updateFlow({ featureName, name, newName });
+        return `RENAMED flow "${name}" → "${flow.name}" under feature "${featureName}" (id ${flow.id}). Sibling env clones cascaded — report it as RENAMED.`;
+      }
+      case "lattice_delete_flow": {
+        const featureName = str("featureName").trim();
+        const name = str("name").trim();
+        if (!featureName || !name) return "Error: featureName and name are required.";
+        if (!deps.deleteFlow) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so flow tracking is unavailable.";
+        }
+        const flow = await deps.deleteFlow({ featureName, name });
+        return `DELETED flow "${flow.name}" under feature "${featureName}" (id ${flow.id}). Sibling env clones went with it; the parent feature stays — report it as DELETED.`;
+      }
+      case "lattice_read_cases": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        if (!featureName || !flowName) return "Error: featureName and flowName are required.";
+        if (!deps.readCases) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const result = await deps.readCases({ featureName, flowName });
+        if (result.cases.length === 0) {
+          return `Feature "${result.featureName}" / flow "${result.flowName}" has NO test cases yet.`;
+        }
+        const lines = result.cases.map(
+          (c) =>
+            `• [${c.status}/${c.priority}] ${c.title}\n  steps: ${c.steps || "(none)"}\n  expected: ${c.expectedResult || "(none)"}`,
+        );
+        return clip(
+          `${result.cases.length} test case(s) under "${result.flowName}":\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_write_case": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        if (!featureName || !flowName || !title) {
+          return "Error: featureName, flowName and title are required.";
+        }
+        if (!deps.createCase) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const priority = str("priority");
+        if (priority && !["low", "medium", "high"].includes(priority)) {
+          return "Error: priority must be one of low, medium, high.";
+        }
+        const tags = Array.isArray(input.tags)
+          ? (input.tags as unknown[]).filter(
+              (tag): tag is string => typeof tag === "string" && tag.trim() !== "",
+            )
+          : [];
+        const steps = str("steps");
+        const expectedResult = str("expectedResult");
+        const row = await deps.createCase({
+          featureName,
+          flowName,
+          title,
+          ...(steps ? { steps } : {}),
+          ...(expectedResult ? { expectedResult } : {}),
+          ...(priority ? { priority: priority as "low" | "medium" | "high" } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+        });
+        return `CREATED test case "${row.title}" under flow "${row.flowName}" (status "untested"). It appears on the flow's Test Cases sheet — report it as CREATED.`;
+      }
+      case "lattice_edit_case": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        if (!featureName || !flowName || !title) {
+          return "Error: featureName, flowName and title are required.";
+        }
+        if (!deps.editCase) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const changes: {
+          newTitle?: string;
+          steps?: string;
+          expectedResult?: string;
+          status?: string;
+          priority?: "low" | "medium" | "high";
+          tags?: string[];
+        } = {};
+        if (input.newTitle !== undefined) {
+          const newTitle = str("newTitle").trim();
+          if (!newTitle) return "Error: newTitle cannot be empty.";
+          changes.newTitle = newTitle;
+        }
+        if (input.steps !== undefined) changes.steps = str("steps");
+        if (input.expectedResult !== undefined) changes.expectedResult = str("expectedResult");
+        if (input.status !== undefined) {
+          const status = str("status");
+          if (!["untested", "pass", "fail", "blocked", "skipped"].includes(status)) {
+            return "Error: status must be one of untested, pass, fail, blocked, skipped.";
+          }
+          changes.status = status;
+        }
+        if (input.priority !== undefined) {
+          const priority = str("priority");
+          if (!["low", "medium", "high"].includes(priority)) {
+            return "Error: priority must be one of low, medium, high.";
+          }
+          changes.priority = priority as "low" | "medium" | "high";
+        }
+        if (Array.isArray(input.tags)) {
+          changes.tags = (input.tags as unknown[]).filter(
+            (tag): tag is string => typeof tag === "string" && tag.trim() !== "",
+          );
+        }
+        if (Object.keys(changes).length === 0) {
+          return "Error: pass at least one field to change (newTitle, steps, expectedResult, status, priority, tags).";
+        }
+        const row = await deps.editCase({ featureName, flowName, title, ...changes });
+        const changed = Object.keys(changes).join(", ");
+        return `EDITED test case "${row.title}" under flow "${row.flowName}" (changed: ${changed}) — report it as EDITED.`;
+      }
+      case "lattice_delete_case": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        if (!featureName || !flowName || !title) {
+          return "Error: featureName, flowName and title are required.";
+        }
+        if (!deps.deleteCase) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const row = await deps.deleteCase({ featureName, flowName, title });
+        return `DELETED test case "${row.title}" under flow "${row.flowName}" — report it as DELETED.`;
+      }
       default:
         return `Error: unknown tool "${name}".`;
     }
@@ -623,6 +1049,26 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
       return "Checking git status";
     case "browser":
       return `Browser — ${str("tool") || "tool"}`;
+    case "lattice_create_feature":
+      return `Creating tracked feature "${str("name") || "feature"}"`;
+    case "lattice_update_feature":
+      return `Renaming tracked feature "${str("name") || "?"}" → "${str("newName") || "?"}"`;
+    case "lattice_delete_feature":
+      return `Deleting tracked feature "${str("name") || "feature"}"`;
+    case "lattice_create_flow":
+      return `Creating flow "${str("name") || "flow"}" under "${str("featureName") || "feature"}"`;
+    case "lattice_update_flow":
+      return `Renaming flow "${str("name") || "?"}" → "${str("newName") || "?"}"`;
+    case "lattice_delete_flow":
+      return `Deleting flow "${str("name") || "flow"}" under "${str("featureName") || "feature"}"`;
+    case "lattice_read_cases":
+      return `Reading test cases of "${str("flowName") || "flow"}"`;
+    case "lattice_write_case":
+      return `Writing test case "${str("title") || "case"}"`;
+    case "lattice_edit_case":
+      return `Editing test case "${str("title") || "case"}"`;
+    case "lattice_delete_case":
+      return `Deleting test case "${str("title") || "case"}"`;
     default:
       // Playwright MCP tools ride in as pw_browser_navigate etc.
       if (name.startsWith("pw_")) {
@@ -728,7 +1174,7 @@ export async function runWorkbenchAiTurn({
     const turnText =
       turn === 0
         ? `${contextHeader}${contextHeader ? "---\n\n" : ""}${prompt}`
-        : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the user's language, and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
+        : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the same language as the user's most recent ACTUAL message (not this instruction — classify it per the LANGUAGE GATE in your instructions: an English task gets an entirely English summary, a Banglish/Bengali task gets an entirely Bengali-script summary), and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
     // The ORIGINAL prompt enters the ledger on the first turn — without
     // this, turn 2+ sees only "[tool results]" and the model loses the
     // task entirely (observed live: it asked "what should I build?" on a
@@ -754,11 +1200,16 @@ export async function runWorkbenchAiTurn({
         ? "PLAN MODE: The user wants a PLAN before any work happens. Reply with ONLY a numbered step-by-step plan (files to touch, commands to run, how you will VERIFY each step). Do NOT start executing. Keep it tight — max ~10 steps."
         : "",
       noWorkspace
-        ? "NO WORKSPACE FOLDER is open — the workspace_* tools (files, search, terminal, git, dev server, open folder/file) are NOT available and MUST NOT be attempted. The BROWSER tools ARE fully available and need NO folder: the browser gateway tool and pw_browser_* tools drive a real Chromium through the local runner. When the user gives a URL to open, navigate, check or VERIFY — navigate there yourself, walk the page (snapshot, click through, read console errors, broken links, network failures) and end with a STRUCTURED REPORT: what loaded, what worked, every issue found with severity and evidence, and a pass/fail verdict per area. When the user asks for file/command work, tell them to open a folder first (Explorer → Open Folder)."
+        ? "NO WORKSPACE FOLDER is open — the workspace_* tools (files, search, terminal, git, dev server, open folder/file) are NOT available and MUST NOT be attempted. The BROWSER tools ARE fully available and need NO folder: the browser gateway tool and pw_browser_* tools drive a real Chromium through the local runner. Feature tracking (the lattice_* tools) ALSO works with no folder. When the user gives a URL to open, navigate, check or VERIFY — navigate there yourself, walk the page (snapshot, click through, read console errors, broken links, network failures) and end with a STRUCTURED REPORT: what loaded, what worked, every issue found with severity and evidence, and a pass/fail verdict per area. When the user asks for file/command work, tell them to open a folder first (Explorer → Open Folder)."
         : "",
       autoAccept
         ? "AUTO-ACCEPT MODE is ON: workspace_write_file / workspace_edit_file apply edits to disk DIRECTLY — there is no review gate. Describe every edit as APPLIED (with the file path); NEVER say proposed / diff review / accept-reject."
         : "",
+      // LANGUAGE GATE — deliberately the LAST block of the system prompt:
+      // models weight the end of the prompt most, and the detailed rule
+      // near the top alone let English prompts slip into Bengali replies
+      // (observed live, 1-in-5). Classification happens per message.
+      "LANGUAGE GATE — applies to EVERY reply, no exceptions:\n1. Look at the CURRENT user message only. All/mostly English words → the ENTIRE reply is in English. Romanized Bengali (Banglish) or Bengali script → the ENTIRE reply is in proper Bengali script (বাংলা লিপি), never romanized.\n2. One reply, one language — never mix scripts mid-reply. Code, file paths, commands and technical terms stay English in both cases.",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -769,15 +1220,20 @@ export async function runWorkbenchAiTurn({
       // cannot emit a tool_use block against a tool-less request.
       // No-workspace mode keeps the BROWSER toolset (the runner's
       // Playwright drives Chromium with no folder involved) plus
-      // memory_save — only the workspace_* file/terminal/git tools are
-      // dropped, so URL navigation/verification works folder-less.
+      // memory_save and the lattice_* tracked-feature tools (all talk
+      // to the host project / runner, not the filesystem) — only the
+      // workspace_* file/terminal/git tools are dropped, so URL
+      // navigation and feature tracking work folder-less.
       ...(planOnly
         ? {}
         : noWorkspace
           ? {
               tools: [
                 ...WORKBENCH_TOOLS.filter(
-                  (tool) => tool.name === "browser" || tool.name === "memory_save",
+                  (tool) =>
+                    tool.name === "browser" ||
+                    tool.name === "memory_save" ||
+                    tool.name.startsWith("lattice_"),
                 ),
                 ...(await getBrowserTools()),
               ],

@@ -2189,28 +2189,39 @@ export function useTestCases(flowId: string): UseQueryResult<TestCase[]> {
     // Disable until we actually have a flow id — otherwise an
     // empty-string key fires a no-op request that 400s.
     enabled: Boolean(userId && flowId),
-    queryFn: async () => {
-      const raw = await testCasesCollection.list({
-        pageNo: 1,
-        pageSize: 500,
-        filter: { flowId },
-      });
-      // Blocks SDK `list()` returns a paged payload
-      // `{ data: { getTestCases: { items, totalCount, ... } } }` —
-      // `unwrapPaged` walks past either wrapper shape and lands on
-      // the bare `{ items, totalCount }` so the rest of the hook
-      // can treat it like every other list hook does.
-      const rows = unwrapPaged<CloudTestCase>(raw).items;
-      return rows
-        .map((r) => toTestCase(r))
-        .sort((a, b) => {
-          if (!a.order && !b.order) return 0;
-          if (!a.order) return 1;
-          if (!b.order) return -1;
-          return a.order.localeCompare(b.order, undefined, { numeric: true });
-        });
-    },
+    queryFn: () => fetchTestCases(flowId),
   });
+}
+
+/**
+ * Plain (non-hook) fetch of one flow's test cases — the exact fetch +
+ * map + sort `useTestCases` runs, exported so callers with no React
+ * render in scope can read rows FRESH at call time. The workbench AI's
+ * case tools resolve cases inside an async dep closure that holds one
+ * render's snapshot; a cache read there goes stale mid-run (observed
+ * with the feature/flow tools), so this fetches straight from the
+ * gateway instead.
+ */
+export async function fetchTestCases(flowId: string): Promise<TestCase[]> {
+  const raw = await testCasesCollection.list({
+    pageNo: 1,
+    pageSize: 500,
+    filter: { flowId },
+  });
+  // Blocks SDK `list()` returns a paged payload
+  // `{ data: { getTestCases: { items, totalCount, ... } } }` —
+  // `unwrapPaged` walks past either wrapper shape and lands on
+  // the bare `{ items, totalCount }` so the rest of the hook
+  // can treat it like every other list hook does.
+  const rows = unwrapPaged<CloudTestCase>(raw).items;
+  return rows
+    .map((r) => toTestCase(r))
+    .sort((a, b) => {
+      if (!a.order && !b.order) return 0;
+      if (!a.order) return 1;
+      if (!b.order) return -1;
+      return a.order.localeCompare(b.order, undefined, { numeric: true });
+    });
 }
 
 // --- Flow comments ----------------------------------------------------------

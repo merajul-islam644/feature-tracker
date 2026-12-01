@@ -55,8 +55,27 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useProject, useProjectFeatures, useUserAiConfig } from "@/lib/blocks/hooks";
+import { useQueryClient } from "@tanstack/react-query";
+import type { Feature, Flow, TestCase } from "@/lib/blocks/data";
+import {
+  fetchTestCases,
+  queryKeys,
+  useAddTestCase,
+  useCreateFeature,
+  useCreateFlow,
+  useDeleteFeature,
+  useDeleteFlow,
+  useDeleteTestCase,
+  useProject,
+  useProjectFeatures,
+  useProjectFlows,
+  useUpdateFeature,
+  useUpdateFlow,
+  useUpdateTestCase,
+  useUserAiConfig,
+} from "@/lib/blocks/hooks";
 import { useActiveEnv } from "@/contexts/ActiveEnvContext";
+import { useAuth } from "@/hooks/useAuth";
 import { localFolder } from "../../../lib/workspace/localFolder";
 import { getSelectionText } from "../lib/editorActions";
 import { runWorkbenchAiTurn, type WorkbenchAiContext, type WorkbenchAiTurnResult } from "../lib/workbenchAi";
@@ -410,6 +429,138 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   const activeEnv = useActiveEnv();
   const projectQuery = useProject(projectId);
   const featuresQuery = useProjectFeatures(projectId, activeEnv?.envSlug);
+  // Tracked-feature management — the SAME mutations the Features page
+  // uses, so tester guards, cache invalidation and inbox notifications
+  // apply to AI-driven creates/renames/deletes identically.
+  const createFeatureMutation = useCreateFeature();
+  const updateFeatureMutation = useUpdateFeature();
+  const deleteFeatureMutation = useDeleteFeature();
+  // Flows — project-wide read for name resolution, plus the same three
+  // mutations the Features page uses (tester guards, cascades and cache
+  // invalidation all inherited).
+  const flowsQuery = useProjectFlows(projectId, activeEnv?.envSlug);
+  const createFlowMutation = useCreateFlow();
+  const updateFlowMutation = useUpdateFlow();
+  const deleteFlowMutation = useDeleteFlow();
+  // Test cases — the spreadsheet's own mutations (no tester guard: testers
+  // author cases by design). Reads go through fetchTestCases (fresh
+  // gateway fetch) so mid-run writes are visible to the next tool call.
+  const addTestCaseMutation = useAddTestCase();
+  const updateTestCaseMutation = useUpdateTestCase();
+  const deleteTestCaseMutation = useDeleteTestCase();
+  const queryClient = useQueryClient();
+  const { currentUser } = useAuth();
+  const userId = currentUser?.id ?? "";
+  /** Await the feature-list refetch the mutations' invalidation kicked
+   *  off. mutateAsync resolves when the CACHE is invalidated, but the
+   *  refetch lands later — observed live, the AI's very next tool call
+   *  read the STALE list (old names), concluded a rename that HAD
+   *  applied "didn't happen", and burned 4 turns probing. Awaiting the
+   *  refetch makes findFeature see reality on the next call. */
+  const refreshFeatureList = async (): Promise<void> => {
+    await queryClient.refetchQueries({ queryKey: ["features", userId, projectId] });
+  };
+  /** Exact case-insensitive name → feature row. Returns an error string
+   *  when the name matches nothing (with the available names listed) or
+   *  is ambiguous — the AI tool relays it verbatim for self-correction.
+   *  The model only ever sees feature NAMES, so the panel — not the
+   *  model — resolves the real record id here. */
+  const findFeature = (name: string): { feature: Feature } | { error: string } => {
+    // LIVE cache read — NOT the render-captured featuresQuery.data. The
+    // deps close over THIS render's query results for the whole send, so
+    // a list captured before the run can't see records the same run
+    // created (observed live: feature created, then a flow under it in
+    // the SAME run mislabeled the fresh feature "not in scope").
+    // getQueryData sees whatever refreshFeatureList has already fetched.
+    const list =
+      queryClient.getQueryData<Feature[]>(
+        queryKeys.features(userId, projectId, activeEnv?.envSlug),
+      ) ?? [];
+    const matches = list.filter(
+      (feature) => feature.name.trim().toLowerCase() === name.trim().toLowerCase(),
+    );
+    if (matches.length === 0) {
+      const names = list.slice(0, 15).map((feature) => `"${feature.name}"`).join(", ");
+      return {
+        error: `No tracked feature named "${name}" in this project scope. Tracked features: ${names || "(none)"}.`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        error: `Multiple tracked features named "${name}" exist — rename one via the Features page first, then retry.`,
+      };
+    }
+    return { feature: matches[0] };
+  };
+  /** featureName + flowName → resolved pair. Feature resolution first
+   *  (its error names the tracked features), then the flow within that
+   *  feature's scope — an unknown flow error lists the feature's actual
+   *  flows so the AI can self-correct on the next turn. */
+  const findFlow = (
+    featureName: string,
+    flowName: string,
+  ): { feature: Feature; flow: Flow } | { error: string } => {
+    const featureResolved = findFeature(featureName);
+    if ("error" in featureResolved) return featureResolved;
+    // Same live-cache rule as findFeature — useProjectFlows' key is the
+    // features key with "flows" appended (see hooks.ts).
+    const featureFlows = (
+      queryClient.getQueryData<Flow[]>([
+        ...queryKeys.features(userId, projectId, activeEnv?.envSlug),
+        "flows",
+      ]) ?? []
+    ).filter((flow) => flow.featureId === featureResolved.feature.id);
+    const flowMatches = featureFlows.filter(
+      (flow) => flow.name.trim().toLowerCase() === flowName.trim().toLowerCase(),
+    );
+    if (flowMatches.length === 0) {
+      const names = featureFlows
+        .slice(0, 12)
+        .map((flow) => `"${flow.name}"`)
+        .join(", ");
+      return {
+        error: `Feature "${featureResolved.feature.name}" has no flow named "${flowName}". Its flows: ${names || "(none)"}.`,
+      };
+    }
+    if (flowMatches.length > 1) {
+      return {
+        error: `Multiple flows named "${flowName}" exist under "${featureResolved.feature.name}" — rename one via the Features page first, then retry.`,
+      };
+    }
+    return { feature: featureResolved.feature, flow: flowMatches[0] };
+  };
+  /** Per-feature flow list refetch — the flow mutations invalidate the
+   *  ["flows", userId, featureId] cache, but the refetch lands later;
+   *  awaiting it keeps the Features page's flow rows (and any follow-up
+   *  AI call) honest, same rationale as refreshFeatureList. */
+  const refreshFeatureFlows = async (featureId: string): Promise<void> => {
+    await queryClient.refetchQueries({ queryKey: queryKeys.flows(userId, featureId) });
+  };
+  /** Resolve a test case by title inside an already-resolved flow —
+   *  FRESH gateway fetch (not cache), so a case written earlier in the
+   *  same AI run is visible to the next tool call. */
+  const findCaseInFlow = async (
+    flowId: string,
+    flowTitle: string,
+    caseTitle: string,
+  ): Promise<{ row: TestCase } | { error: string }> => {
+    const cases = await fetchTestCases(flowId);
+    const matches = cases.filter(
+      (c) => c.title.trim().toLowerCase() === caseTitle.trim().toLowerCase(),
+    );
+    if (matches.length === 0) {
+      const names = cases.slice(0, 12).map((c) => `"${c.title}"`).join(", ");
+      return {
+        error: `Flow "${flowTitle}" has no test case named "${caseTitle}". Its cases: ${names || "(none)"}.`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        error: `Multiple test cases named "${caseTitle}" exist under "${flowTitle}" — rename one via the Test Cases sheet first, then retry.`,
+      };
+    }
+    return { row: matches[0] };
+  };
   const featureNames = useMemo(
     () =>
       (featuresQuery.data ?? [])
@@ -927,6 +1078,209 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
               setMemory(addMemory(projectId, fact));
               push({ role: "activity", text: `Memory saved: ${fact}` });
             },
+            // Feature creation goes through the SAME useCreateFeature the
+            // modal uses. Undefined until the host project resolves — the
+            // tool then reports a readable error instead of failing blind.
+            // The active env rides along, so the feature lands in the SAME
+            // env this panel's feature list is scoped to.
+            createFeature: projectQuery.data
+              ? async (input) => {
+                  const feature = await createFeatureMutation.mutateAsync({
+                    projectId,
+                    name: input.name,
+                    envSlug: activeEnv?.envSlug,
+                    ...(input.githubLink ? { githubLink: input.githubLink } : {}),
+                  });
+                  await refreshFeatureList();
+                  return { id: feature.id, name: feature.name };
+                }
+              : undefined,
+            // Rename/delete resolve the feature by NAME first — an
+            // unknown or ambiguous name throws a readable error the
+            // model relays (and corrects) on the next turn.
+            //
+            // Both report the values the CALLER knows are true, never
+            // the mutation's mapped echo: the cloud's ack-shaped update
+            // response maps to name: undefined (observed live), which
+            // printed "undefined" into the tool result and sent the
+            // model chasing a failure that never existed.
+            updateFeature: projectQuery.data
+              ? async (input) => {
+                  const found = findFeature(input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  await updateFeatureMutation.mutateAsync({
+                    id: found.feature.id,
+                    projectId,
+                    patch: { name: input.newName },
+                  });
+                  await refreshFeatureList();
+                  return { id: found.feature.id, name: input.newName };
+                }
+              : undefined,
+            deleteFeature: projectQuery.data
+              ? async (input) => {
+                  const found = findFeature(input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  await deleteFeatureMutation.mutateAsync({
+                    id: found.feature.id,
+                    projectId,
+                  });
+                  await refreshFeatureList();
+                  return { id: found.feature.id, name: found.feature.name };
+                }
+              : undefined,
+            // Flow tools — same discipline as the feature tools: resolve
+            // names → ids HERE (the model only sees names), await the
+            // refetches before returning, and report values the caller
+            // knows are true rather than the mutation's mapped echo.
+            createFlow: projectQuery.data
+              ? async (input) => {
+                  const found = findFeature(input.featureName);
+                  if ("error" in found) throw new Error(found.error);
+                  const flow = await createFlowMutation.mutateAsync({
+                    projectId,
+                    featureId: found.feature.id,
+                    name: input.name,
+                    envSlug: activeEnv?.envSlug,
+                    ...(input.description ? { description: input.description } : {}),
+                    ...(input.steps && input.steps.length > 0 ? { steps: input.steps } : {}),
+                  });
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return { id: flow.id, name: flow.name, featureName: found.feature.name };
+                }
+              : undefined,
+            updateFlow: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  // `status` is required on every flow update (requiredOn: 3)
+                  // — echo the flow's CURRENT status unchanged; this tool
+                  // renames only. `?? "active"` preserves what the UI shows
+                  // for legacy records with no stored status.
+                  await updateFlowMutation.mutateAsync({
+                    id: found.flow.id,
+                    projectId,
+                    featureId: found.feature.id,
+                    status: found.flow.status ?? "active",
+                    patch: { name: input.newName },
+                  });
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return { id: found.flow.id, name: input.newName, featureName: found.feature.name };
+                }
+              : undefined,
+            deleteFlow: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  await deleteFlowMutation.mutateAsync({
+                    id: found.flow.id,
+                    projectId,
+                    featureId: found.feature.id,
+                  });
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return { id: found.flow.id, name: found.flow.name, featureName: found.feature.name };
+                }
+              : undefined,
+            // Test-case tools — reads are fresh gateway fetches, so a case
+            // written mid-run is visible to the very next tool call; the
+            // mutations are the spreadsheet's own (its cache invalidation
+            // rides along).
+            readCases: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const cases = await fetchTestCases(found.flow.id);
+                  return {
+                    featureName: found.feature.name,
+                    flowName: found.flow.name,
+                    cases: cases.map((c) => ({
+                      title: c.title,
+                      status: c.status,
+                      priority: c.priority,
+                      steps: c.steps,
+                      expectedResult: c.expectedResult,
+                      tags: c.tags,
+                    })),
+                  };
+                }
+              : undefined,
+            createCase: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  await addTestCaseMutation.mutateAsync({
+                    featureId: found.flow.featureId,
+                    flowId: found.flow.id,
+                    title: input.title,
+                    ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                    ...(input.expectedResult !== undefined
+                      ? { expectedResult: input.expectedResult }
+                      : {}),
+                    ...(input.priority ? { priority: input.priority } : {}),
+                    ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
+                  });
+                  return { title: input.title, flowName: found.flow.name };
+                }
+              : undefined,
+            editCase: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const caseFound = await findCaseInFlow(
+                    found.flow.id,
+                    found.flow.name,
+                    input.title,
+                  );
+                  if ("error" in caseFound) throw new Error(caseFound.error);
+                  const row = caseFound.row;
+                  const nextTitle = input.newTitle ?? row.title;
+                  await updateTestCaseMutation.mutateAsync({
+                    id: row.id,
+                    featureId: found.flow.featureId,
+                    flowId: found.flow.id,
+                    // requiredOn: "Both" echoes — fill from the CURRENT row
+                    // anything the caller didn't ask to change.
+                    status: (input.status ?? row.status) as TestCase["status"],
+                    title: nextTitle,
+                    ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                    ...(input.expectedResult !== undefined
+                      ? { expectedResult: input.expectedResult }
+                      : {}),
+                    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+                    ...(input.tags !== undefined ? { tags: input.tags } : {}),
+                  });
+                  return { title: nextTitle, flowName: found.flow.name };
+                }
+              : undefined,
+            deleteCase: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const caseFound = await findCaseInFlow(
+                    found.flow.id,
+                    found.flow.name,
+                    input.title,
+                  );
+                  if ("error" in caseFound) throw new Error(caseFound.error);
+                  const row = caseFound.row;
+                  // The auto-created placeholder rows the spreadsheet
+                  // stamps on first open are isDeletable: false — the UI
+                  // refuses them and so does this tool.
+                  if (!row.isDeletable) {
+                    throw new Error(
+                      `"${row.title}" is a placeholder row managed by the Test Cases sheet and cannot be deleted.`,
+                    );
+                  }
+                  await deleteTestCaseMutation.mutateAsync({
+                    id: row.id,
+                    flowId: found.flow.id,
+                  });
+                  return { title: row.title, flowName: found.flow.name };
+                }
+              : undefined,
           },
           // Project memory rides into the system prompt every turn.
           memory: memory.map((entry) => entry.text),

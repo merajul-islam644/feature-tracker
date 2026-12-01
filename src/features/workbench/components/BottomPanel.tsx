@@ -3,7 +3,7 @@
 // chronological runner log with auto-scroll, and per-case results
 // under a pass/fail summary strip.
 
-import { useEffect, useRef, useState, type ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { ChevronDown, ChevronUp, Eraser, Globe, Power, RotateCw, TerminalSquare, X } from "lucide-react";
 import { toast } from "sonner";
 import { useT } from "../../../lib/testpilot/i18n";
@@ -43,7 +43,7 @@ export function BottomPanel({ tab, projectId, root, outputLines, onClearOutput, 
   height?: number;
   /** Pointer handler for the top-edge resize sash (like the AI
    *  column's sash); omit to render no sash at all. */
-  onResizeStart?: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  onResizeStart?: (event: PointerEvent<HTMLDivElement>) => void;
   outcome: PlaywrightRunOutcome | undefined;
   runnerOnline: boolean | undefined;
   runnerUrl: string;
