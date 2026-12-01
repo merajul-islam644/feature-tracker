@@ -58,11 +58,11 @@
     },
     {
       "name": "durationMs",
-      "type": "Double",
+      "type": "String",
       "isArray": false,
       "isPIIData": false,
       "isUniqueData": false,
-      "description": "Case duration in milliseconds.",
+      "description": "Case duration in milliseconds. Stored as a stringified number — the gateway's field-type enum has no numeric type, so numeric fields ride as String and consumers parse them.",
       "requiredOn": "None",
       "fields": [],
       "validationRule": null
@@ -80,16 +80,16 @@
     },
     {
       "name": "sortOrder",
-      "type": "Double",
+      "type": "String",
       "isArray": false,
       "isPIIData": false,
       "isUniqueData": false,
-      "description": "Stable ordering inside the run detail view.",
+      "description": "Stable ordering inside the run detail view. Stringified number (see durationMs).",
       "requiredOn": "None",
       "fields": [],
       "validationRule": null
     }
   ],
-  "schemaName": "TestCaseResult",
+  "schemaName": "CaseResult",
   "schemaType": 1
 }

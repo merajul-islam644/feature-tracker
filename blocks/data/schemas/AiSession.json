@@ -1,0 +1,73 @@
+{
+  "collectionName": "blx_AiSessions",
+  "fields": [
+    {
+      "name": "userId",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "IAM user id (OIDC sub) this AI chat session belongs to. Part of the composite lookup key (userId + projectId + sessionId) — one row per user session. The read+write hooks filter by all three to scope the row.",
+      "requiredOn": "Both",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "projectId",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "Lattice project the AI panel is embedded in. Part of the composite lookup key — sessions are scoped per project, matching the panel's localStorage scoping.",
+      "requiredOn": "Both",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "sessionId",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "The panel's own session id (ai-<timestamp>-<rand>). Part of the composite lookup key.",
+      "requiredOn": "Both",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "title",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "Auto-generated session title (first user prompt, truncated).",
+      "requiredOn": "None",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "dataJson",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "JSON-encoded full AiSession snapshot: { id, title, createdAt, updatedAt, entries (ChatEntry[]), history (AiHistoryEntry[]) }. Same shape the panel persists to localStorage — the cloud copy is the cross-device copy.",
+      "requiredOn": "None",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "updatedAt",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "ISO timestamp of the last write. Merge rule: the newer of (cloud row, localStorage row) wins per session id.",
+      "requiredOn": "None",
+      "fields": [],
+      "validationRule": null
+    }
+  ],
+  "schemaName": "AiSession",
+  "schemaType": 1
+}
