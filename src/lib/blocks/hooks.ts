@@ -7273,6 +7273,7 @@ export function useSaveUserNote(): UseMutationResult<
 // UserNote.
 
 export interface CloudAiSessionSnapshot {
+  itemId?: string;
   sessionId: string;
   title: string;
   createdAt: number;
@@ -7304,6 +7305,7 @@ export function useAiSessionsQuery(
       return unwrapPaged<CloudAiSession>(raw).items
         .filter((row) => typeof row.dataJson === "string" && row.dataJson.length > 0)
         .map((row) => ({
+          itemId: String(row.ItemId ?? ""),
           sessionId: String(row.sessionId ?? ""),
           title: String(row.title ?? "New chat"),
           createdAt: Date.parse(String(row.CreatedDate ?? "")) || 0,
@@ -7343,6 +7345,35 @@ export function useSaveAiSession(): UseMutationResult<
         await aiSessionsCollection.update(String(existing.ItemId), fields);
       } else {
         await aiSessionsCollection.create(fields);
+      }
+    },
+  });
+}
+
+/** Delete the cloud row(s) of one session, resolved by the composite key
+ *  (user + project + sessionId) — NOT by a cached ItemId. The panel's
+ *  query snapshot can be stale (created before the session's first cloud
+ *  save), so a snapshot lookup misses rows and the deleted session later
+ *  resurrects on the next mount's merge. Listing fresh at delete time is
+ *  immune to that. */
+export function useDeleteAiSession(): UseMutationResult<
+  void,
+  Error,
+  { userId: string; projectId: string; sessionId: string }
+> {
+  return useMutation({
+    mutationFn: async (input) => {
+      if (!input.userId || !input.projectId || !input.sessionId) {
+        throw new Error("AI session delete requires userId, projectId and sessionId.");
+      }
+      const listRaw = await aiSessionsCollection.list({
+        filter: { userId: input.userId, projectId: input.projectId, sessionId: input.sessionId },
+        pageNo: 1,
+        pageSize: 5,
+      });
+      const rows = unwrapPaged<CloudAiSession>(listRaw).items;
+      for (const row of rows) {
+        if (row.ItemId) await aiSessionsCollection.delete(String(row.ItemId));
       }
     },
   });
