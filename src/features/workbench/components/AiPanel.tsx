@@ -1225,6 +1225,43 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                   return { title: input.title, flowName: found.flow.name };
                 }
               : undefined,
+            // Bulk writer — ROW-PER-SCENARIO IS ENFORCED HERE, in code:
+            // the model hands over its scenario ledger once and this loop
+            // writes every entry as its own registry row with its run
+            // status. Observed live: left to its own discipline, the model
+            // kept summarizing the run into a handful of cases instead of
+            // writing each edge/worst case separately.
+            writeCases: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  let written = 0;
+                  const titles: string[] = [];
+                  for (const c of input.cases) {
+                    await addTestCaseMutation.mutateAsync({
+                      featureId: found.flow.featureId,
+                      flowId: found.flow.id,
+                      title: c.title,
+                      ...(c.steps !== undefined ? { steps: c.steps } : {}),
+                      ...(c.expectedResult !== undefined ? { expectedResult: c.expectedResult } : {}),
+                      ...(c.actualResult !== undefined ? { actualResult: c.actualResult } : {}),
+                      ...(c.status ? { status: c.status } : {}),
+                      ...(c.priority ? { priority: c.priority } : {}),
+                      ...(c.tags && c.tags.length > 0 ? { tags: c.tags } : {}),
+                    });
+                    written += 1;
+                    titles.push(c.title);
+                  }
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return {
+                    written,
+                    flowName: found.flow.name,
+                    featureName: found.feature.name,
+                    titles,
+                  };
+                }
+              : undefined,
             editCase: projectQuery.data
               ? async (input) => {
                   const found = findFlow(input.featureName, input.flowName);
@@ -1248,6 +1285,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                     ...(input.steps !== undefined ? { steps: input.steps } : {}),
                     ...(input.expectedResult !== undefined
                       ? { expectedResult: input.expectedResult }
+                      : {}),
+                    ...(input.actualResult !== undefined
+                      ? { actualResult: input.actualResult }
                       : {}),
                     ...(input.priority !== undefined ? { priority: input.priority } : {}),
                     ...(input.tags !== undefined ? { tags: input.tags } : {}),
@@ -1319,7 +1359,14 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         const boundHit = /Stopped after \d+ tool turns/.test(result.text);
         if (boundHit && continuation < MAX_CONTINUATIONS && !controller.signal.aborted) {
           continuation += 1;
-          turnPrompt = "Continue — finish ALL remaining steps, then give the final pass/fail report. Use tools.";
+          // Registry-duplication guard (observed live): a long QA run
+          // continues after the turn bound, and the continued model
+          // re-created a parallel feature/flow/case set because it no
+          // longer "saw" what the earlier turns had made. The read-first
+          // rule is restated here because the continuation turn is where
+          // it gets lost.
+          turnPrompt =
+            "Continue — finish ALL remaining steps, then give the final pass/fail report. Use tools. IMPORTANT: earlier turns of THIS run may have already created features/flows/test cases in the registry — read the relevant flows (lattice_read_cases) BEFORE creating anything and record results against those existing entries; never create a parallel set.";
           sealStreaming();
           push({ role: "activity", text: `auto: continuing (${continuation}/${MAX_CONTINUATIONS})` });
           continue;
