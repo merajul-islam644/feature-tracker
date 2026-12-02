@@ -58,7 +58,12 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import type { Feature, Flow, TestCase } from "@/lib/blocks/data";
 import {
+  fetchEnvironments,
+  fetchSecrets,
   fetchTestCases,
+  fetchUserPreference,
+  fetchVerificationChecks,
+  fetchVerificationTargets,
   queryKeys,
   useAddTestCase,
   useAiSessionsQuery,
@@ -79,6 +84,7 @@ import {
 } from "@/lib/blocks/hooks";
 import { useActiveEnv } from "@/contexts/ActiveEnvContext";
 import { useAuth } from "@/hooks/useAuth";
+import { readBindings } from "@/lib/issueTrackerBindings";
 import { localFolder } from "../../../lib/workspace/localFolder";
 import { getSelectionText } from "../lib/editorActions";
 import { runWorkbenchAiTurn, type WorkbenchAiContext, type WorkbenchAiTurnResult } from "../lib/workbenchAi";
@@ -1400,6 +1406,105 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                   };
                 }
               : undefined,
+            // Verification-target read — the Issue Tracker's Targets page
+            // data via a fresh gateway fetch (same per-user + env scoping
+            // the Targets page itself uses), so the AI answers "what
+            // targets are set?" from the real rows instead of claiming
+            // it can't see them. Undefined outside an env route — the
+            // tool then reports a readable error.
+            readTargets:
+              projectQuery.data && activeEnv
+                ? async () => {
+                    const targets = await fetchVerificationTargets(
+                      userId,
+                      activeEnv.projectId,
+                      activeEnv.envSlug,
+                    );
+                    return {
+                      envSlug: activeEnv.envSlug,
+                      targets: targets.map((t) => ({
+                        applicationName: t.applicationName,
+                        url: t.url,
+                        enabled: t.enabled,
+                        environment: t.environment,
+                        lastStatus: t.lastStatus,
+                        lastVerifiedAt: t.lastVerifiedAt,
+                      })),
+                    };
+                  }
+                : undefined,
+            // Secret read — the Secrets page's credential display rows,
+            // same fresh env-scoped fetch. Passwords ride the wire
+            // MASKED (the real values never leave the cloud), so this
+            // exposes exactly what the page shows — never a usable
+            // credential. Bindings join from the app's local mirror
+            // (the cloud row strips credentialId) so the AI can also
+            // answer "which target is this credential bound to?".
+            readSecrets:
+              projectQuery.data && activeEnv
+                ? async () => {
+                    const [secrets, targets] = await Promise.all([
+                      fetchSecrets(userId, activeEnv.projectId, activeEnv.envSlug),
+                      fetchVerificationTargets(userId, activeEnv.projectId, activeEnv.envSlug),
+                    ]);
+                    const bindings = readBindings(activeEnv);
+                    const targetName = new Map(
+                      targets.map((t) => [t.id, t.applicationName]),
+                    );
+                    return {
+                      envSlug: activeEnv.envSlug,
+                      secrets: secrets.map((s) => ({
+                        name: s.name,
+                        email: s.email,
+                        passwordMasked: s.passwordMasked,
+                        enabled: s.enabled,
+                        boundTargets: (bindings[s.id] ?? []).flatMap((id) => {
+                          const name = targetName.get(id);
+                          return name ? [name] : [];
+                        }),
+                      })),
+                    };
+                  }
+                : undefined,
+            // Scope read — the Scopes page's per-env check selection plus
+            // the device preset, fresh gateway fetches. The env row id is
+            // resolved first (check rows key off blx_Environments.ItemId);
+            // when it can't be resolved the tool reports the deployment
+            // gap instead of pretending the scope is empty.
+            readScope:
+              projectQuery.data && activeEnv
+                ? async () => {
+                    const envs = await fetchEnvironments(activeEnv.projectId);
+                    const environmentId =
+                      envs.find((e) => e.slug === activeEnv.envSlug)?.id ?? "";
+                    if (!environmentId) {
+                      return {
+                        envSlug: activeEnv.envSlug,
+                        deploymentGap: true,
+                        checks: [],
+                      };
+                    }
+                    const [checks, pref] = await Promise.all([
+                      fetchVerificationChecks(
+                        activeEnv.projectId,
+                        environmentId,
+                      ),
+                      fetchUserPreference(userId),
+                    ]);
+                    return {
+                      envSlug: activeEnv.envSlug,
+                      ...(pref.device ? { device: pref.device } : {}),
+                      checks: checks.map((c) => ({
+                        checkId: c.checkId,
+                        label: c.label,
+                        description: c.description,
+                        enabled: c.enabled,
+                        source: c.source,
+                        ...(c.recommended ? { recommended: true } : {}),
+                      })),
+                    };
+                  }
+                : undefined,
             createCase: projectQuery.data
               ? async (input) => {
                   const found = findFlow(input.featureName, input.flowName);

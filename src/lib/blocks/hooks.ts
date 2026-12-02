@@ -5722,6 +5722,32 @@ export function useRenameProjectEnv(): UseMutationResult<
 // from other envs into the panel. Outside an env the sidebar hides
 // Issue Tracker entry points anyway, so this state is only briefly
 // observable during the transition between routes.
+// One-shot twin of the hook's queryFn below (same shape as
+// `fetchTestCases`): the Workbench AI's `lattice_read_targets` tool calls
+// this so a target added mid-session is visible to the very next read
+// without waiting on a query-cache invalidation. Same per-user + env
+// scoping, same sort — callers pass the resolved (userId, projectId,
+// envSlug) triple; an empty one simply matches nothing.
+export async function fetchVerificationTargets(
+  userId: string,
+  projectId: string,
+  envSlug: string,
+): Promise<VerificationTarget[]> {
+  const raw = await verificationTargetsCollection.list({
+    filter: {
+      ...createdByFilter(userId),
+      projectId,
+      envSlug,
+    },
+    pageNo: 1,
+    pageSize: 200,
+    sort: { LastUpdatedDate: -1 },
+  });
+  return unwrapPaged<unknown>(raw).items.map((t) =>
+    toVerificationTarget(t as Parameters<typeof toVerificationTarget>[0]),
+  );
+}
+
 export function useIssueTrackerTargets(opts?: {
   enabled?: boolean;
 }): UseQueryResult<VerificationTarget[]> {
@@ -5747,21 +5773,12 @@ export function useIssueTrackerTargets(opts?: {
     // keeps the panel responsive after a manual mutation, which
     // invalidates the key anyway.
     staleTime: 30_000,
-    queryFn: async () => {
-      const raw = await verificationTargetsCollection.list({
-        filter: {
-          ...createdByFilter(userId),
-          projectId: activeEnv!.projectId,
-          envSlug: activeEnv!.envSlug,
-        },
-        pageNo: 1,
-        pageSize: 200,
-        sort: { LastUpdatedDate: -1 },
-      });
-      return unwrapPaged<unknown>(raw).items.map((t) =>
-        toVerificationTarget(t as Parameters<typeof toVerificationTarget>[0]),
-      );
-    },
+    queryFn: async () =>
+      fetchVerificationTargets(
+        userId,
+        activeEnv!.projectId,
+        activeEnv!.envSlug,
+      ),
   });
 }
 
@@ -5770,6 +5787,31 @@ export function useIssueTrackerTargets(opts?: {
 // `passwordMasked` rides alone on the wire, the form holds the value
 // during the active session and clears on unmount (see the form's
 // local-state treatment + spec section 12.3).
+// One-shot twin of `useIssueTrackerSecrets`' queryFn (same shape as
+// `fetchVerificationTargets` above): the Workbench AI's
+// `lattice_read_secrets` tool calls this. Passwords are masked on the
+// wire by design — the real values never leave the cloud, so the AI
+// only ever sees the same display rows the Secrets page renders.
+export async function fetchSecrets(
+  userId: string,
+  projectId: string,
+  envSlug: string,
+): Promise<Secret[]> {
+  const raw = await secretsCollection.list({
+    filter: {
+      ...createdByFilter(userId),
+      projectId,
+      envSlug,
+    },
+    pageNo: 1,
+    pageSize: 200,
+    sort: { CreatedDate: -1 },
+  });
+  return unwrapPaged<unknown>(raw).items.map((s) =>
+    toSecret(s as Parameters<typeof toSecret>[0]),
+  );
+}
+
 export function useIssueTrackerSecrets(opts?: {
   enabled?: boolean;
 }): UseQueryResult<Secret[]> {
@@ -5787,21 +5829,8 @@ export function useIssueTrackerSecrets(opts?: {
     // matches the mutation invalidation latency for create/delete
     // events on this collection.
     staleTime: 30_000,
-    queryFn: async () => {
-      const raw = await secretsCollection.list({
-        filter: {
-          ...createdByFilter(userId),
-          projectId: activeEnv!.projectId,
-          envSlug: activeEnv!.envSlug,
-        },
-        pageNo: 1,
-        pageSize: 200,
-        sort: { CreatedDate: -1 },
-      });
-      return unwrapPaged<unknown>(raw).items.map((s) =>
-        toSecret(s as Parameters<typeof toSecret>[0]),
-      );
-    },
+    queryFn: async () =>
+      fetchSecrets(userId, activeEnv!.projectId, activeEnv!.envSlug),
   });
 }
 
@@ -6954,6 +6983,43 @@ export function useSaveSecretBindings(): UseMutationResult<
 // id for the GitHub PAT. Mirrors `useUserAiConfig` — different cache
 // key so a chat proxy change never flushes the preferences and vice
 // versa.
+// One-shot twin of `useUserPreference`'s queryFn (same deployment-gap
+// catch → empty row): the Workbench AI's `lattice_read_scope` tool
+// reports the device preset from here.
+export async function fetchUserPreference(
+  userId: string,
+): Promise<UserPreference> {
+  const empty = {
+    id: "",
+    userId,
+    scope: "",
+    device: "",
+    activeSession: "",
+    customChecks: [],
+    repoBrowserPath: "",
+    githubCredentialId: "",
+    activeEnvironmentId: "",
+  };
+  try {
+    const raw = await userPreferencesCollection.list({
+      filter: { userId },
+      pageNo: 1,
+      pageSize: 1,
+    });
+    const row = unwrapPaged<CloudUserPreference>(raw).items[0];
+    if (!row) return empty;
+    return toUserPreference(row);
+  } catch (err) {
+    if (typeof console !== "undefined") {
+      console.warn(
+        "[fetchUserPreference] cloud read failed; returning empty row",
+        { userId, err },
+      );
+    }
+    return empty;
+  }
+}
+
 export function useUserPreference(opts?: {
   enabled?: boolean;
 }): UseQueryResult<UserPreference> {
@@ -8220,6 +8286,37 @@ async function seedBuiltinChecks(
   }
 }
 
+// One-shot twin of `useEnvironments`' queryFn (same deployment-gap
+// catch → `[]`): the Workbench AI's `lattice_read_scope` tool resolves
+// the active env's row id through this before reading its check rows.
+export async function fetchEnvironments(
+  projectId: string,
+): Promise<Environment[]> {
+  try {
+    const raw = await environmentsCollection.list({
+      filter: { projectId },
+      pageNo: 1,
+      pageSize: 100,
+    });
+    const rows = unwrapPaged<CloudEnvironment>(raw).items.map(toEnvironment);
+    // `order` is the sparse sort key the seeds write (0/10/20/30;
+    // custom envs +10 past the max) — an ascending sort is all the
+    // env pages need.
+    return rows.sort((a, b) => a.order - b.order);
+  } catch (err) {
+    // Deployment-gap: the schema isn't deployed yet → HTTP 400. Warn
+    // and hand back empty; same retry-off / warn-once policy as the
+    // other deployment-gap hooks.
+    if (typeof console !== "undefined") {
+      console.warn("[fetchEnvironments] cloud read failed; returning empty", {
+        projectId,
+        err,
+      });
+    }
+    return [];
+  }
+}
+
 export function useEnvironments(
   projectId: string | null,
 ): UseQueryResult<Environment[]> {
@@ -8676,6 +8773,46 @@ export function useDeleteEnvironment(): UseMutationResult<
 // One row per check per environment (blx_VerificationChecks). Builtin rows
 // mirror the 11-check catalog; `enabled` is the per-env selection that used
 // to live (entangled with the definitions) in UserPreference.customChecksJson.
+
+// One-shot twin of `useVerificationChecks`' queryFn (same deployment-gap
+// catch → `[]`, same builtin-first sort): the Workbench AI's
+// `lattice_read_scope` tool reads the env's check selection through this.
+export async function fetchVerificationChecks(
+  projectId: string,
+  environmentId: string,
+): Promise<EnvVerificationCheck[]> {
+  try {
+    // Flat {projectId, environmentId} filter — both columns are in the
+    // collection's fields selector (the selector-gating rule).
+    const raw = await verificationChecksCollection.list({
+      filter: {
+        projectId,
+        environmentId,
+      },
+      pageNo: 1,
+      pageSize: 200,
+    });
+    const rows = unwrapPaged<CloudVerificationCheck>(raw).items.map(
+      toVerificationCheck,
+    );
+    // Builtin checks first (catalog order is the Scope page's menu
+    // order), then custom rows newest-last.
+    return rows.sort((a, b) => {
+      if (a.source !== b.source) return a.source === "builtin" ? -1 : 1;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+  } catch (err) {
+    // Deployment-gap: 400 until the schema deploys — same policy as the
+    // hook: warn once, hand back empty.
+    if (typeof console !== "undefined") {
+      console.warn(
+        "[fetchVerificationChecks] cloud read failed; returning empty",
+        { projectId, environmentId, err },
+      );
+    }
+    return [];
+  }
+}
 
 export function useVerificationChecks(
   projectId: string | null,
