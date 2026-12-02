@@ -2084,6 +2084,34 @@ export const flowsCollection = scopedCollection<CloudFlow>("Flow", {
 export const directMessagesCollection = blocksClient.data.collection<CloudDirectMessage>("DirectMessage", {
   fields: ["senderId", "recipientId", "content", "readAt", "attachmentFileId", "reactions", "editedAt", "deletedAt", "messageType", "callSummary", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
 });
+// --- Chat signals (instant delivery + typing for member chat) -------------
+//
+// Tiny protocol rows written by the chat signal layer (chatSignals.ts).
+// The notifier SERVICE was live-tested first and is not browser-viable:
+// its unread endpoint requires a GET request body, which browsers cannot
+// send (Fetch throws, XHR silently drops), and GetNotifications persists
+// app-written rows but never lists them back. So the receiver rides the
+// Data Gateway — the same proven pattern as DirectMessage/CallSignal —
+// with the 5s messages poll kept as the durability net.
+export interface CloudChatSignal {
+  ItemId: string;
+  senderId: string;
+  recipientId: string;
+  /** `'message' | 'typing'` — see the schema's kind description. */
+  kind: string;
+  /** DirectMessage ItemId for 'message' signals; empty for 'typing'. */
+  messageId?: string;
+  CreatedDate: string;
+  LastUpdatedDate: string;
+}
+// `recipientId` MUST be selected — the reader polls with
+// `filter: { recipientId: me }`, and an unselected filter column is a
+// silent no-op at the gateway (the same rule as every per-user
+// collection above). `CreatedDate` rides along: it is the reader's
+// cursor (process rows newer than the last-seen timestamp).
+export const chatSignalsCollection = blocksClient.data.collection<CloudChatSignal>("ChatSignal", {
+  fields: ["senderId", "recipientId", "kind", "messageId", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
+});
 // `callerId` AND `recipientId` MUST both be in the selector — the active-
 // signal read uses two list calls (outbox `callerId: me` + inbox
 // `recipientId: me`) and the incoming-call auto-open reads with

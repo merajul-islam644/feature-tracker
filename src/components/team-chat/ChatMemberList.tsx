@@ -53,6 +53,14 @@ interface ChatMemberListProps {
   members: ChatMember[];
   lastByMember: Map<string, DirectMessage>;
   unreadByMember: Map<string, number>;
+  /**
+   * Members currently typing → local receive time (ms), straight from
+   * the notifier signal layer (chatSignals.ts). Live entries only —
+   * the map self-expires upstream, so no TTL math happens here. When a
+   * member is typing, their preview line shows "typing…" instead of
+   * the last message, matching WhatsApp's roster behavior.
+   */
+  typingIds: ReadonlyMap<string, number>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   loading: boolean;
@@ -69,6 +77,7 @@ export function ChatMemberList({
   members,
   lastByMember,
   unreadByMember,
+  typingIds,
   selectedId,
   onSelect,
   loading,
@@ -143,6 +152,7 @@ export function ChatMemberList({
             {visible.map((member) => {
               const last = lastByMember.get(member.id);
               const unread = unreadByMember.get(member.id) ?? 0;
+              const isTyping = typingIds.has(member.id);
               const isSelected = member.id === selectedId;
               return (
                 <li key={member.id}>
@@ -212,14 +222,22 @@ export function ChatMemberList({
                       <p
                         className={cn(
                           "mt-0.5 truncate text-[11px]",
-                          unread > 0
-                            ? "font-medium text-foreground"
-                            : "text-muted-foreground",
+                          isTyping
+                            ? // Typing wins over everything — the live
+                              // signal reads as the conversation's
+                              // present tense, so it wears the same
+                              // success token as the thread header.
+                              "font-medium text-emerald-600 dark:text-emerald-400"
+                            : unread > 0
+                              ? "font-medium text-foreground"
+                              : "text-muted-foreground",
                         )}
                       >
-                        {last
-                          ? previewLabel(last, member.id, t)
-                          : member.email}
+                        {isTyping
+                          ? t("chat.typing", "typing…")
+                          : last
+                            ? previewLabel(last, member.id, t)
+                            : member.email}
                       </p>
                     </span>
                     {unread > 0 && (

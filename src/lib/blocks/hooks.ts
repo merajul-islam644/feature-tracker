@@ -25,6 +25,7 @@ import {
 import { useAuth } from "@/hooks/useAuth";
 import { useActiveEnv } from "@/contexts/ActiveEnvContext";
 import { blocksClient } from "./client";
+import { pushChatSignal } from "./chatSignals";
 import {
   createdByFilter,
   featuresCollection,
@@ -1145,8 +1146,10 @@ export async function fetchProjectContents(
 // the recipient reads it back through `recipientId`. The gateway's flat
 // AND-filters can't express "senderId = me OR recipientId = me", so the
 // read is two list calls (outbox + inbox) merged and deduped by ItemId.
-// There's no push channel for Blocks Data, so the query polls every 5s
-// while the page is mounted — WhatsApp-ish liveness without websockets.
+// Delivery latency comes from the ChatSignal layer (chatSignals.ts —
+// a tiny sibling collection polled every ~2s that invalidates this
+// query the moment a message lands); this 5s poll is the durability
+// net that keeps chat alive when the signal channel is degraded.
 
 export function useDirectMessages(): UseQueryResult<DirectMessage[]> {
   const { currentUser } = useAuth();
@@ -1206,8 +1209,18 @@ export function useSendDirectMessage(): UseMutationResult<
           : (created as CloudDirectMessage);
       return toDirectMessage(item as Parameters<typeof toDirectMessage>[0]);
     },
-    onSuccess: () => {
+    onSuccess: (message, input) => {
       qc.invalidateQueries({ queryKey: queryKeys.directMessages(userId) });
+      // Realtime wake-up for the recipient — fire-and-forget (see
+      // chatSignals.ts / realtimeHub.ts). On a connected hub it delivers
+      // in milliseconds; this 5s Data poll remains the fallback whenever
+      // the socket or token is unavailable.
+      pushChatSignal({
+        senderId: userId,
+        recipientId: input.recipientId,
+        kind: "message",
+        messageId: message.id,
+      });
     },
   });
 }
@@ -1316,13 +1329,21 @@ export function useSendChatAttachment(): UseMutationResult<
         fileId: presign.fileId,
       };
     },
-    onSuccess: ({ fileId }) => {
+    onSuccess: ({ message, fileId }, { recipientId }) => {
       qc.invalidateQueries({ queryKey: queryKeys.directMessages(userId) });
       // Prefill the URL cache so the new bubble's <img> renders immediately
       // without waiting for the bubble component to mount the query.
       qc.prefetchQuery({
         queryKey: queryKeys.fileDownloadUrl(fileId),
         queryFn: () => fetchFileDownloadUrl(fileId),
+      });
+      // Same realtime wake-up as the text path — the recipient's hub
+      // subscription invalidates the messages query the moment this lands.
+      pushChatSignal({
+        senderId: userId,
+        recipientId,
+        kind: "message",
+        messageId: message.id,
       });
     },
   });
