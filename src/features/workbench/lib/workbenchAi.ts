@@ -154,6 +154,59 @@ export type WorkbenchAiDeps = {
     flowName: string;
     title: string;
   }) => Promise<{ title: string; flowName: string }>;
+  /** Read the host project's Issue Tracker VERIFICATION TARGETS (the
+   *  Targets page) — a fresh gateway fetch scoped to the active env.
+   *  Undefined when no host project/env has resolved; the tool then
+   *  returns a readable error instead of being silently absent.
+   *  lastStatus/lastVerifiedAt stay `| undefined`-tolerant — legacy
+   *  rows omit them. */
+  readTargets?: () => Promise<{
+    envSlug?: string;
+    targets: {
+      applicationName: string;
+      url: string;
+      enabled: boolean;
+      environment: string;
+      lastStatus: string | null | undefined;
+      lastVerifiedAt: string | null | undefined;
+    }[];
+  }>;
+  /** Read the host project's Issue Tracker SECRETS (the Secrets page) —
+   *  same fresh env-scoped fetch. Passwords arrive MASKED on the wire
+   *  (the real values never leave the cloud), so the tool only ever
+   *  exposes the display rows the Secrets page shows. `boundTargets`
+   *  carries the display names of the verification targets each secret
+   *  is bound to (the binding lives in the app's local mirror — the
+   *  cloud row strips credentialId). */
+  readSecrets?: () => Promise<{
+    envSlug?: string;
+    secrets: {
+      name: string;
+      email: string;
+      passwordMasked: string;
+      enabled: boolean;
+      boundTargets?: string[];
+    }[];
+  }>;
+  /** Read the host project's Issue Tracker SCOPE (the Scopes page) —
+   *  which verification checks are enabled/disabled for the active env
+   *  plus the device preset. Fresh gateway fetch; `deploymentGap` is
+   *  true when the env row couldn't be resolved (schema undeployed or
+   *  the env genuinely has no rows yet — the Scope page then shows its
+   *  read-only catalog fallback). */
+  readScope?: () => Promise<{
+    envSlug?: string;
+    device?: string;
+    deploymentGap?: boolean;
+    checks: {
+      checkId: string;
+      label: string;
+      description: string;
+      enabled: boolean;
+      source: string;
+      recommended?: boolean;
+    }[];
+  }>;
 };
 
 const FILE_CAP = 24_000;
@@ -470,6 +523,24 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
       required: ["featureName", "flowName", "title"],
     },
   },
+  {
+    name: "lattice_read_targets",
+    description:
+      "READ every verification TARGET configured on the HOST Lattice project's Targets page — display name, application URL, enabled state, environment and last verification status, scoped to the current env. No arguments. Use it whenever the user asks which targets/URLs are set, what the Issue Tracker will verify, to pick targets for a browser QA run, or to verify a target add/toggle actually landed. Call this BEFORE ever claiming you cannot see the Targets page — the data comes straight from the same cloud collection the page renders.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "lattice_read_secrets",
+    description:
+      "READ the credential display rows configured on the HOST Lattice project's Secrets page — account name, email, MASKED password, enabled state and which verification targets each credential is BOUND to, scoped to the current env. No arguments. Use it when the user asks which secrets/credentials exist, which account a flow logs into, or which target a credential is bound to. The real passwords NEVER appear — the cloud masks them on the wire, so never claim to have (or ask for) a usable password from this tool; if a flow needs the actual credential, ask the user to paste it in chat or via the Secrets page.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "lattice_read_scope",
+    description:
+      "READ the verification SCOPE configured on the HOST Lattice project's Scopes page — every check (builtin + custom) with its enabled/disabled state for the current env, plus the device preset the run's browser viewport uses. No arguments. Use it when the user asks which checks will run, before a verification run, or to verify a toggle actually landed. Call this BEFORE ever claiming you cannot see the Scopes page.",
+    input_schema: { type: "object", properties: {} },
+  },
 ];
 
 /** Browser tools discovered live from the runner's Playwright catalog —
@@ -504,7 +575,7 @@ Rules:
 - CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
-- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
+- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (name, email, MASKED password — the cloud never returns real passwords, so never claim to have a usable credential from it). lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
 - Keep answers concise and concrete. Reference files by path and lines when useful.
@@ -1004,6 +1075,61 @@ async function executeTool(
         const row = await deps.deleteCase({ featureName, flowName, title });
         return `DELETED test case "${row.title}" under flow "${row.flowName}" — report it as DELETED.`;
       }
+      case "lattice_read_targets": {
+        if (!deps.readTargets) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the Issue Tracker's verification targets are unavailable.";
+        }
+        const result = await deps.readTargets();
+        if (result.targets.length === 0) {
+          return `The Targets page has NO verification targets configured${result.envSlug ? ` for the "${result.envSlug}" env` : ""} yet.`;
+        }
+        const lines = result.targets.map(
+          (t) =>
+            `• ${t.applicationName} — ${t.url} [${t.enabled ? "enabled" : "disabled"}${t.lastStatus ? `; last run: ${t.lastStatus}` : ""}]`,
+        );
+        return clip(
+          `${result.targets.length} verification target(s) on the Targets page${result.envSlug ? ` (env: ${result.envSlug})` : ""}:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_read_secrets": {
+        if (!deps.readSecrets) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the Issue Tracker's secrets are unavailable.";
+        }
+        const result = await deps.readSecrets();
+        if (result.secrets.length === 0) {
+          return `The Secrets page has NO credentials configured${result.envSlug ? ` for the "${result.envSlug}" env` : ""} yet.`;
+        }
+        const lines = result.secrets.map((s) => {
+          const bound =
+            s.boundTargets && s.boundTargets.length > 0
+              ? `; bound to: ${s.boundTargets.join(", ")}`
+              : "; not bound to any target";
+          return `• ${s.name} — ${s.email || "(no email)"} [password: ${s.passwordMasked}${s.enabled ? "" : "; disabled"}${bound}]`;
+        });
+        return clip(
+          `${result.secrets.length} secret row(s) on the Secrets page${result.envSlug ? ` (env: ${result.envSlug})` : ""} — passwords are MASKED, the real values are not retrievable:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_read_scope": {
+        if (!deps.readScope) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the verification scope is unavailable.";
+        }
+        const result = await deps.readScope();
+        if (result.deploymentGap || result.checks.length === 0) {
+          return `The Scopes page has NO check rows configured${result.envSlug ? ` for the "${result.envSlug}" env` : ""} yet (deployment gap or untouched scope — the page would show its read-only catalog fallback with nothing selected).`;
+        }
+        const enabledCount = result.checks.filter((c) => c.enabled).length;
+        const lines = result.checks.map(
+          (c) =>
+            `• [${c.enabled ? "x" : " "}] ${c.label} (${c.checkId}${c.source !== "builtin" ? `, ${c.source}` : ""})${c.enabled ? "" : " — disabled"}`,
+        );
+        return clip(
+          `Verification scope${result.envSlug ? ` for the "${result.envSlug}" env` : ""}: ${enabledCount} of ${result.checks.length} check(s) enabled${result.device ? `, device preset: ${result.device}` : ""}:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
       default:
         return `Error: unknown tool "${name}".`;
     }
@@ -1214,6 +1340,12 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
       return `Editing test case "${str("title") || "case"}"`;
     case "lattice_delete_case":
       return `Deleting test case "${str("title") || "case"}"`;
+    case "lattice_read_targets":
+      return "Reading verification targets";
+    case "lattice_read_secrets":
+      return "Reading secrets";
+    case "lattice_read_scope":
+      return "Reading verification scope";
     default:
       // Playwright MCP tools ride in as pw_browser_navigate etc.
       if (name.startsWith("pw_")) {
