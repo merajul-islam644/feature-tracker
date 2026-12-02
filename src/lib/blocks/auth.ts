@@ -4,8 +4,115 @@
 
 import type { BlocksOidcUserInfo } from "@seliseblocks/client";
 import { blocksClient, clearAuthOverlay } from "./client";
+import { isJwtExpired } from "./jwt";
 
 const RETURN_TO_KEY = "blocks:returnTo";
+
+// --- App-owned bearer tokens (explicit-token login mode) -------------------
+//
+// The FeatureTracker OIDC client runs as `client-type public` (the
+// blocks-iam-sso-oidc-configuration recipe for browser clients), so IAM's
+// idp.callback returns tokens IN THE RESPONSE BODY alongside the session
+// cookie. The cookie keeps driving every ordinary API call unchanged; the
+// captured bearer exists purely for surfaces that demand a JWT — today the
+// platform's realtime NotificationHub (chat signals), which rejects
+// cookie-only clients with 401 + www-authenticate: Bearer (verified live
+// 2026-12-02).
+//
+// Storage: sessionStorage — survives reloads in the tab, dies with it.
+// Standard SPA compromise: an XSS in this origin could read the tab's
+// tokens, but nothing persists across browsers or sessions. `logout` and
+// `completeLogin` clear it.
+
+const ACCESS_TOKEN_KEY = "blocks:bearerAccess";
+const REFRESH_TOKEN_KEY = "blocks:bearerRefresh";
+
+function readStored(key: string): string | null {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string | null): void {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Storage unavailable — tokens stay memory-only for this tab session.
+  }
+}
+
+function clearStoredTokens(): void {
+  writeStored(ACCESS_TOKEN_KEY, null);
+  writeStored(REFRESH_TOKEN_KEY, null);
+}
+
+// Snapshot so the refresh flow can keep serving the in-memory token even
+// when sessionStorage is unavailable.
+let memoryAccess: string | null = null;
+let memoryRefresh: string | null = null;
+
+function storeTokens(access: string | null, refresh: string | null): void {
+  memoryAccess = access;
+  memoryRefresh = refresh;
+  writeStored(ACCESS_TOKEN_KEY, access);
+  writeStored(REFRESH_TOKEN_KEY, refresh);
+}
+
+function currentAccessToken(): string | null {
+  return memoryAccess ?? readStored(ACCESS_TOKEN_KEY);
+}
+
+function currentRefreshToken(): string | null {
+  return memoryRefresh ?? readStored(REFRESH_TOKEN_KEY);
+}
+
+// De-dupes concurrent refresh callers (chat signal + UI firing at once).
+let refreshInFlight: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+  const refresh = currentRefreshToken();
+  if (!refresh) return null;
+  try {
+    const response = (await blocksClient.auth.oidc.refreshToken({
+      refreshToken: refresh,
+      scope: "openid profile offline_access",
+    })) as { access_token?: string; refresh_token?: string };
+    if (!response.access_token) return null;
+    storeTokens(response.access_token, response.refresh_token ?? refresh);
+    return response.access_token;
+  } catch {
+    // Refresh rejected (expired/revoked) — the stored pair is dead.
+    clearStoredTokens();
+    memoryAccess = null;
+    memoryRefresh = null;
+    return null;
+  }
+}
+
+/**
+ * Resolves the best available bearer token for JWT-demanding surfaces:
+ * the org-switch overlay token (pre-existing behavior), then the
+ * callback-captured token, refreshing it once when expired. Concurrent
+ * callers share one refresh call. `null` → no usable token; callers must
+ * degrade (e.g. chat falls back to polling — the badge shows it).
+ */
+export async function getValidAccessToken(): Promise<string | undefined> {
+  const overlay = await blocksClient.auth.accessToken();
+  if (overlay) return overlay;
+
+  const cached = currentAccessToken();
+  if (cached && !isJwtExpired(cached)) return cached;
+
+  if (!refreshInFlight) {
+    refreshInFlight = refreshAccessToken().finally(() => {
+      refreshInFlight = null;
+    });
+  }
+  return (await refreshInFlight) ?? undefined;
+}
 
 // `startLogin` stashes the post-login destination, then triggers the hosted
 // OIDC redirect. The SDK's `redirectToProvider` reads the OIDC config off
@@ -30,6 +137,9 @@ export async function completeLogin(
   // A fresh hosted session must never inherit a stale token overlay from a
   // previous login in this tab — drop it BEFORE IAM sets the new cookie.
   clearAuthOverlay();
+  clearStoredTokens();
+  memoryAccess = null;
+  memoryRefresh = null;
   try {
     const response = await blocksClient.auth.idp.callback(callbackUrl);
     if ((response as { error?: unknown }).error) {
@@ -40,6 +150,20 @@ export async function completeLogin(
           (response as { error?: string }).error ??
           "Authentication failed.",
       };
+    }
+    // Explicit-token mode (public OIDC client): IAM returns tokens in the
+    // callback body alongside the session cookie. Capture them for the
+    // realtime hub; the cookie still drives all ordinary API calls, so a
+    // token-less response is simply the cookie-only mode and nothing breaks.
+    const body = response as {
+      access_token?: string;
+      accessToken?: string;
+      refresh_token?: string;
+      refreshToken?: string;
+    };
+    const access = body.access_token ?? body.accessToken;
+    if (access) {
+      storeTokens(access, body.refresh_token ?? body.refreshToken ?? null);
     }
     return { ok: true, returnTo };
   } catch (err) {
@@ -109,9 +233,13 @@ export async function fetchUserRoles(
 // Asks IAM to invalidate the current session cookie, then forgets it locally.
 // Always returns; errors are swallowed because the local logout still succeeds.
 export async function logout(): Promise<void> {
-  // Drop the overlay session even if the network call fails — the UI must
-  // never keep riding an old bearer token after a signed-out state.
+  // Drop the overlay session AND the captured bearer pair even if the
+  // network call fails — the UI must never keep riding an old token after
+  // a signed-out state.
   clearAuthOverlay();
+  clearStoredTokens();
+  memoryAccess = null;
+  memoryRefresh = null;
   try {
     await blocksClient.auth.logout();
   } catch {
@@ -119,14 +247,9 @@ export async function logout(): Promise<void> {
   }
 }
 
-// For the default cookie-only flow there is no caller-owned bearer token to
-// refresh; IAM owns the cookie. Kept as a stub so future callers (e.g. a
-// server-to-server adapter that returns tokens in the body) have a stable
-// home for the refresh-token path.
-export async function getValidAccessToken(): Promise<string | undefined> {
-  const token = await blocksClient.auth.accessToken();
-  return token ?? undefined;
-}
+// (getValidAccessToken moved to the token-store section at the top of
+// this file — it now serves the captured-bearer flow, not just the
+// overlay stub.)
 
 function readReturnTo(): string {
   try {

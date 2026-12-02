@@ -149,6 +149,25 @@ function presenceLabel(lastIso: string | undefined, t: ReturnType<typeof useT>):
   });
 }
 
+// Three bouncing dots for the live "typing…" indicator in the thread
+// header (and roster). Pure Tailwind: `animate-bounce` staggered with
+// inline animation-delay — no custom keyframes needed. `aria-hidden`
+// because the visible "typing…" text next to it already carries the
+// meaning for screen readers.
+function TypingDots() {
+  return (
+    <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+      {[0, 1, 2].map((i) => (
+        <span
+          key={i}
+          className="h-1 w-1 animate-bounce rounded-full bg-current"
+          style={{ animationDelay: `${i * 150}ms` }}
+        />
+      ))}
+    </span>
+  );
+}
+
 // Inline highlight for a substring inside a message bubble. Renders
 // the match wrapped in a <mark> so the user sees WHERE inside the
 // bubble the search hit. Splits on a case-insensitive regex; the
@@ -212,13 +231,31 @@ interface ChatThreadProps {
   messages: DirectMessage[];
   me: string;
   sending: boolean;
-  onSend: (content: string) => void;
+  /**
+   * True while the counterpart is actively typing — driven by the
+   * notifier signal layer (chatSignals.ts) in ChatPage and self-expiring
+   * there. Renders the header's live "typing…" indicator.
+   */
+  peerTyping: boolean;
+  /**
+   * Composer change handler shim — fires the throttled typing signal to
+   * the counterpart. Throttling lives in useTypingSignal, not here.
+   */
+  onTyping: () => void;
+  /**
+   * Send a text message. Resolves once the DirectMessage row is written;
+   * REJECTS on failure (after the caller has toasted the reason) so the
+   * composer can keep the draft instead of silently dropping the text.
+   */
+  onSend: (content: string) => Promise<void>;
   /**
    * Send the staged text + image. The composer only fires this when
    * `attachedFile` is non-null; text-only sends go through `onSend` so
-   * the two flows keep their independent pending state.
+   * the two flows keep their independent pending state. Same failure
+   * contract as `onSend` — the caller toasts then rejects, so the
+   * staged file + text survive a failed upload.
    */
-  onSendAttachment: (content: string, file: File) => void;
+  onSendAttachment: (content: string, file: File) => Promise<void>;
   onBack: () => void;
 }
 
@@ -303,6 +340,8 @@ export function ChatThread({
   messages,
   me,
   sending,
+  peerTyping,
+  onTyping,
   onSend,
   onSendAttachment,
   onBack,
@@ -364,22 +403,37 @@ export function ChatThread({
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [messages.length, member.id]);
 
-  const submit = () => {
+  // Composer submit. The draft / staged file are cleared ONLY after the
+  // send mutation settles successfully — a failed round-trip (network
+  // down, gateway 4xx/5xx) rejects back up from the parent's mutateAsync
+  // (having already toasted the reason) and everything staged survives,
+  // so the user can just hit send again instead of retyping from memory.
+  const submit = async () => {
     const trimmed = draft.trim();
     if (sending) return;
     if (attachedFile) {
       // Empty text is fine — the user can send an image-only message.
-      onSendAttachment(trimmed, attachedFile);
+      try {
+        await onSendAttachment(trimmed, attachedFile);
+      } catch {
+        return; // draft + attachment chip stay staged
+      }
       setAttachedFile(null);
-      setDraft("");
+      // Clear only what was actually sent — text typed while the upload
+      // was in flight survives the post-send wipe.
+      setDraft((current) => (current === trimmed ? "" : current));
       // Reset the native picker so picking the same file again still fires
       // `onChange` — the same trick ProfilePictureUpload uses.
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
     if (!trimmed) return;
-    onSend(trimmed);
-    setDraft("");
+    try {
+      await onSend(trimmed);
+    } catch {
+      return; // draft stays — nothing was lost
+    }
+    setDraft((current) => (current === trimmed ? "" : current));
   };
 
   // Open the OS file picker through the hidden <input>. The input is
@@ -736,19 +790,26 @@ export function ChatThread({
             <p className="truncate text-sm font-semibold text-foreground">
               {member.name}
             </p>
-            <p
-              className={cn(
-                "truncate text-[10px] font-medium tracking-wide",
-                // Active (< 5m) wears the success token so the green
-                // dot under the name reads as a real status — older
-                // sessions drop back to the muted gray.
-                isActive(lastIncoming)
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : "text-muted-foreground",
-              )}
-            >
-              {presenceLabel(lastIncoming, t)}
-            </p>
+            {peerTyping ? (
+              <p className="flex items-center gap-1 truncate text-[10px] font-medium tracking-wide text-emerald-600 dark:text-emerald-400">
+                {t("chat.typing", "typing…")}
+                <TypingDots />
+              </p>
+            ) : (
+              <p
+                className={cn(
+                  "truncate text-[10px] font-medium tracking-wide",
+                  // Active (< 5m) wears the success token so the green
+                  // dot under the name reads as a real status — older
+                  // sessions drop back to the muted gray.
+                  isActive(lastIncoming)
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-muted-foreground",
+                )}
+              >
+                {presenceLabel(lastIncoming, t)}
+              </p>
+            )}
           </div>
         </div>
         {/* Action affordances — every icon does something real:
@@ -1335,7 +1396,7 @@ export function ChatThread({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            submit();
+            void submit();
           }}
           className="flex items-center gap-1 rounded-2xl border border-input bg-muted/40 px-2.5 py-1.5 transition-colors focus-within:border-ring focus-within:bg-background focus-within:ring-2 focus-within:ring-ring"
         >
@@ -1380,7 +1441,12 @@ export function ChatThread({
             ref={composerRef}
             type="text"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              // Ping the counterpart (throttled inside useTypingSignal)
+              // so their header/roster shows the live typing indicator.
+              if (e.target.value.trim()) onTyping();
+            }}
             placeholder={t("chat.placeholder", `Message ${member.name}…`)}
             aria-label={t("chat.placeholder", "Type a message…")}
             className="h-8 min-w-0 flex-1 bg-transparent px-1 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none"
