@@ -11,6 +11,8 @@
 //   • headed by default — the user SEES the browser the chat drives.
 
 import { spawn } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 const MCP_PACKAGE = "@playwright/mcp@0.0.82";
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -182,7 +184,29 @@ export async function listPlaywrightTools() {
   }));
 }
 
-/** Forward one browser tool call; text parts joined, images counted. */
+/** Evidence dir for QA runs — the bridge SAVES every image a browser
+ *  tool returns (screenshots, failure captures) under qa-evidence/ in
+ *  the runner's working directory and NAMES the path in the result.
+ *  The chat AI's testing workflow cites these paths as the Evidence
+ *  Reference, so the save is part of the contract — without it the
+ *  model was told to cite files that never existed. */
+async function saveEvidence(name, block) {
+  try {
+    const dir = join(process.cwd(), "qa-evidence");
+    await mkdir(dir, { recursive: true });
+    // Date.now() filenames — ISO colons are illegal on Windows.
+    const ext = block.mimeType === "image/jpeg" ? ".jpg" : ".png";
+    const file = `${name.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}-${evidenceSeq++}${ext}`;
+    await writeFile(join(dir, file), Buffer.from(block.data ?? "", "base64"));
+    return `qa-evidence/${file}`;
+  } catch {
+    return null; // evidence saving never breaks the browser call itself
+  }
+}
+let evidenceSeq = 1;
+
+/** Forward one browser tool call; text parts joined, images saved to
+ *  qa-evidence/ (path reported) instead of silently discarded. */
 export async function callPlaywrightTool(name, args) {
   return enqueueTool(async () => {
     await ensureReady();
@@ -199,12 +223,18 @@ export async function callPlaywrightTool(name, args) {
       throw new Error(`playwright tool ${name} failed${detail ? `: ${detail}` : ""}`);
     }
     const parts = [];
+    const saved = [];
     let images = 0;
     for (const block of res?.content ?? []) {
       if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
-      else if (block.type === "image") images += 1;
+      else if (block.type === "image") {
+        images += 1;
+        const path = await saveEvidence(name, block);
+        if (path) saved.push(path);
+      }
     }
-    if (images > 0) parts.push(`[${images} image${images > 1 ? "s" : ""} captured]`);
+    if (saved.length > 0) parts.push(`[saved ${saved.length} screenshot(s): ${saved.join(", ")}]`);
+    else if (images > 0) parts.push(`[${images} image${images > 1 ? "s" : ""} captured — not saved]`);
     return parts.join("\n").trim() || "(no output)";
   });
 }

@@ -65,10 +65,6 @@ import type { Project } from "../../../lib/demo/data";
 import { setWorkspaceInfo } from "../../../shared/workspaceRegistry";
 import { workbenchStore } from "../state/workbenchStore";
 import { hasActiveEditor, jumpActive } from "../lib/editorActions";
-import {
-  setWorkspaceChatState,
-  setWorkspaceRootSetter,
-} from "../../../lib/workspaceChatContext";
 
 export const DEFAULT_BASE_URL = "https://example.com";
 
@@ -1910,46 +1906,6 @@ export function useTestWorkspace(project: Project) {
     }
   }
 
-  // ── Chat bridge (the AI assistant's workspace_* tools) ─────────────
-  // The retired /panel page used to stamp this module registry; the
-  // workbench owns that job now, so the chat resolves whatever folder
-  // THIS workbench (on /tests or /panel) has open. Runner-mode roots
-  // only — browser-FSA handles have no absolute path the runner could
-  // serve. The setter backs `workspace_open_folder`: validate the path
-  // exists, then load it through the same flow as an OS pick.
-  const chatOpenRef = useRef<(path: string) => void>(() => {});
-  chatOpenRef.current = (path: string) => {
-    void ensureLoaded([path]);
-    workbenchStore.setActivePath(path);
-  };
-  const chatLoadRef = useRef<(path: string) => Promise<string>>(async () => "");
-  chatLoadRef.current = async (path: string) => {
-    if (opening) return "Skipped — another folder open is already in flight.";
-    const { exists } = await localFolder.listTree({ root: path, maxDepth: 1 });
-    if (!exists) return `Skipped — "${path}" does not exist on this machine.`;
-    const ok = await loadFolder(path, { announce: true, claim: true });
-    return ok
-      ? `Opened ${path}`
-      : `Couldn't open "${path}" — the runner refused it.`;
-  };
-  useEffect(() => {
-    if (!root || fsaRoot) {
-      setWorkspaceChatState(null);
-      return;
-    }
-    setWorkspaceChatState({
-      workspaceId: "runner",
-      root,
-      openPaths: [],
-      activePath: null,
-      openFile: (path: string) => chatOpenRef.current(path),
-    });
-    return () => setWorkspaceChatState(null);
-  }, [root, fsaRoot]);
-  useEffect(() => {
-    setWorkspaceRootSetter((path: string) => chatLoadRef.current(path));
-    return () => setWorkspaceRootSetter(null);
-  }, []);
 
   return {
     paths,

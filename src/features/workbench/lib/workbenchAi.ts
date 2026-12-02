@@ -50,6 +50,163 @@ export type WorkbenchAiDeps = {
   openFile: (path: string) => Promise<void>;
   /** Persist one durable fact to project memory. */
   saveMemory: (text: string) => void;
+  /** Create a tracked Feature in the HOST Lattice project — wired to the
+   *  SAME useCreateFeature mutation the AddFeature modal uses, so the
+   *  tester guard, wire-shape fixes, cache invalidation and inbox
+   *  notifications all apply unchanged. Undefined when no host project
+   *  has resolved yet; the tool then returns a readable error instead
+   *  of being silently absent. */
+  createFeature?: (input: {
+    name: string;
+    githubLink?: string;
+  }) => Promise<{ id: string; name: string }>;
+  /** Rename a tracked Feature — the panel resolves `name` to the real
+   *  record id against its already-loaded feature list, so the model
+   *  never passes (or invents) raw ids. */
+  updateFeature?: (input: {
+    name: string;
+    newName: string;
+  }) => Promise<{ id: string; name: string }>;
+  /** Delete a tracked Feature (permanent, cascades sibling env clones
+   *  via useDeleteFeature). Same name → id resolution as update. */
+  deleteFeature?: (input: { name: string }) => Promise<{ id: string; name: string }>;
+  /** Create a Flow UNDER a tracked Feature (useCreateFlow — status
+   *  "draft", inherits the parent feature's env). The panel resolves
+   *  the parent feature by name. */
+  createFlow?: (input: {
+    featureName: string;
+    name: string;
+    description?: string;
+    steps?: string[];
+  }) => Promise<{ id: string; name: string; featureName: string }>;
+  /** Rename a Flow under a tracked Feature — both names resolved by
+   *  the panel against its loaded feature/flow lists. */
+  updateFlow?: (input: {
+    featureName: string;
+    name: string;
+    newName: string;
+  }) => Promise<{ id: string; name: string; featureName: string }>;
+  /** Delete a Flow under a tracked Feature (permanent, cascades
+   *  sibling env clones). Parent feature is NOT touched. */
+  deleteFlow?: (input: {
+    featureName: string;
+    name: string;
+  }) => Promise<{ id: string; name: string; featureName: string }>;
+  /** Read one flow's test cases — fresh gateway fetch, full rows. */
+  readCases?: (input: {
+    featureName: string;
+    flowName: string;
+  }) => Promise<{
+    featureName: string;
+    flowName: string;
+    cases: {
+      title: string;
+      status: string;
+      priority: string;
+      steps: string;
+      expectedResult: string;
+      tags: string[];
+    }[];
+  }>;
+  /** Create a test case under a flow (status starts "untested"). */
+  createCase?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+    steps?: string;
+    expectedResult?: string;
+    priority?: "low" | "medium" | "high";
+    tags?: string[];
+  }) => Promise<{ title: string; flowName: string }>;
+  /** BULK-create test cases — one registry ROW PER SCENARIO, enforced by
+   *  the loop below, not by the model's discipline. Status/actualResult
+   *  can ride along for already-executed scenarios. */
+  writeCases?: (input: {
+    featureName: string;
+    flowName: string;
+    cases: {
+      title: string;
+      steps?: string;
+      expectedResult?: string;
+      actualResult?: string;
+      status?: "untested" | "pass" | "fail" | "blocked" | "skipped";
+      priority?: "low" | "medium" | "high";
+      tags?: string[];
+    }[];
+  }) => Promise<{ written: number; filled: number; flowName: string; featureName: string; titles: string[] }>;
+  /** Edit a test case — pass ONLY the fields to change; unresolved
+   *  required echoes (status/title) are filled from the current row. */
+  editCase?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+    newTitle?: string;
+    steps?: string;
+    expectedResult?: string;
+    actualResult?: string;
+    status?: string;
+    priority?: "low" | "medium" | "high";
+    tags?: string[];
+  }) => Promise<{ title: string; flowName: string }>;
+  /** Delete a test case. Placeholder rows (isDeletable false) refuse. */
+  deleteCase?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+  }) => Promise<{ title: string; flowName: string }>;
+  /** Read the host project's Issue Tracker VERIFICATION TARGETS (the
+   *  Targets page) — a fresh gateway fetch scoped to the active env.
+   *  Undefined when no host project/env has resolved; the tool then
+   *  returns a readable error instead of being silently absent.
+   *  lastStatus/lastVerifiedAt stay `| undefined`-tolerant — legacy
+   *  rows omit them. */
+  readTargets?: () => Promise<{
+    envSlug?: string;
+    targets: {
+      applicationName: string;
+      url: string;
+      enabled: boolean;
+      environment: string;
+      lastStatus: string | null | undefined;
+      lastVerifiedAt: string | null | undefined;
+    }[];
+  }>;
+  /** Read the host project's Issue Tracker SECRETS (the Secrets page) —
+   *  same fresh env-scoped fetch. Passwords arrive MASKED on the wire
+   *  (the real values never leave the cloud), so the tool only ever
+   *  exposes the display rows the Secrets page shows. `boundTargets`
+   *  carries the display names of the verification targets each secret
+   *  is bound to (the binding lives in the app's local mirror — the
+   *  cloud row strips credentialId). */
+  readSecrets?: () => Promise<{
+    envSlug?: string;
+    secrets: {
+      name: string;
+      email: string;
+      passwordMasked: string;
+      enabled: boolean;
+      boundTargets?: string[];
+    }[];
+  }>;
+  /** Read the host project's Issue Tracker SCOPE (the Scopes page) —
+   *  which verification checks are enabled/disabled for the active env
+   *  plus the device preset. Fresh gateway fetch; `deploymentGap` is
+   *  true when the env row couldn't be resolved (schema undeployed or
+   *  the env genuinely has no rows yet — the Scope page then shows its
+   *  read-only catalog fallback). */
+  readScope?: () => Promise<{
+    envSlug?: string;
+    device?: string;
+    deploymentGap?: boolean;
+    checks: {
+      checkId: string;
+      label: string;
+      description: string;
+      enabled: boolean;
+      source: string;
+      recommended?: boolean;
+    }[];
+  }>;
 };
 
 const FILE_CAP = 24_000;
@@ -167,7 +324,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "browser",
     description:
-      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs.",
+      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. EVERY screenshot is auto-saved to disk under the runner's qa-evidence/ folder and the result names the saved path (qa-evidence/<name>.png) — cite that path as the Evidence Reference in bug reports and test cases.",
     input_schema: {
       type: "object",
       properties: {
@@ -192,6 +349,198 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
       required: ["text"],
     },
   },
+  {
+    name: "lattice_create_feature",
+    description:
+      "Create a tracked FEATURE in the HOST Lattice project (the project this panel lives in) — it lands on the project's Features page with status \"backlog\". Use this ONLY when the user wants the project-management registry updated (\"add/track a feature\", \"feature ta add koro\") — NOT when they want code written; building code stays with the workspace tools. Check the HOST PROJECT feature list in your instructions first and never create a near-duplicate. ONE feature per call, short human-readable name (never a file path or tool name). When the user's specification numbers its features (\"1.1\", \"1.2\", \"2.1\" …), mirror that numbering EXACTLY and CONSISTENTLY in every name of the batch — a batch that mixes \"1.1 Create Account\" with a bare \"Login\" has lost the traceability the numbering exists for (observed live).",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Short feature title, e.g. \"Password reset flow\"" },
+        githubLink: { type: "string", description: "Optional GitHub issue/PR/repo URL" },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "lattice_update_feature",
+    description:
+      "Rename a tracked FEATURE in the HOST Lattice project. Pass the feature's CURRENT name (exact, from the HOST PROJECT feature list) and the NEW name. Renames cascade to sibling env clones automatically. Use ONLY for the project-management registry — never as a substitute for renaming code files.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Current feature title (exact)" },
+        newName: { type: "string", description: "New feature title" },
+      },
+      required: ["name", "newName"],
+    },
+  },
+  {
+    name: "lattice_delete_feature",
+    description:
+      "Delete a tracked FEATURE from the HOST Lattice project. PERMANENT and destructive — flows under it become unreachable and sibling env clones are removed too. Call it ONLY when the user EXPLICITLY asks to delete that feature (\"feature ta delete koro\", \"remove the X feature\"); never on a guess, never as cleanup. If the request is ambiguous about WHICH feature, ask first.",
+    input_schema: {
+      type: "object",
+      properties: { name: { type: "string", description: "Feature title to delete (exact)" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "lattice_create_flow",
+    description:
+      "Create a FLOW (an ordered user journey / behavior spec) UNDER an existing tracked FEATURE of the HOST Lattice project. Pass featureName (exact, from the HOST PROJECT feature list — create the feature first with lattice_create_feature if it doesn't exist yet) and the flow name; optional description and steps (ordered array of short step strings). New flows start with status \"draft\" and inherit the feature's environment. Use ONLY for the project-management registry, never for writing code. Check the parent feature's existing flows (via lattice tools' errors or user statements) to avoid duplicates.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        name: { type: "string", description: "Short flow title, e.g. \"Login → dashboard journey\"" },
+        description: { type: "string", description: "Optional one-paragraph flow description" },
+        steps: { type: "array", items: { type: "string" }, description: "Optional ordered steps, one string each" },
+      },
+      required: ["featureName", "name"],
+    },
+  },
+  {
+    name: "lattice_update_flow",
+    description:
+      "Rename a FLOW under a tracked FEATURE of the HOST Lattice project. Pass featureName + the flow's CURRENT name (exact) and newName. Renames cascade to sibling env clones automatically. Registry-only — never a substitute for renaming code files.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        name: { type: "string", description: "Current flow title (exact)" },
+        newName: { type: "string", description: "New flow title" },
+      },
+      required: ["featureName", "name", "newName"],
+    },
+  },
+  {
+    name: "lattice_delete_flow",
+    description:
+      "Delete a FLOW under a tracked FEATURE of the HOST Lattice project. PERMANENT — sibling env clones of the flow go too, but the parent feature stays. Call it ONLY when the user EXPLICITLY asks to delete that flow; never on a guess. If ambiguous about WHICH flow or feature, ask first.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        name: { type: "string", description: "Flow title to delete (exact)" },
+      },
+      required: ["featureName", "name"],
+    },
+  },
+  {
+    name: "lattice_read_cases",
+    description:
+      "READ every test case under a FLOW of the HOST Lattice project — full rows with status, priority, steps and expected results. Pass featureName + flowName (exact). Use it to check existing coverage before writing cases, to answer questions about a flow's cases, to verify a write/edit actually landed, and in TESTING MODE to retrieve the previous run's results as the regression baseline.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+      },
+      required: ["featureName", "flowName"],
+    },
+  },
+  {
+    name: "lattice_write_case",
+    description:
+      "CREATE a single test case under a FLOW of the HOST Lattice project — use ONLY for one-off additions. To document a test run with MULTIPLE scenarios use lattice_write_cases (bulk) instead: one call, one registry row per scenario, guaranteed.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Short case title, e.g. \"Login with wrong password shows error\"" },
+        steps: { type: "string", description: "Ordered steps as text" },
+        expectedResult: { type: "string", description: "What should happen when the steps run" },
+        priority: { type: "string", enum: ["low", "medium", "high"] },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["featureName", "flowName", "title"],
+    },
+  },
+  {
+    name: "lattice_write_cases",
+    description:
+      "BULK-CREATE test cases under one FLOW of the HOST Lattice project — the standard way to document a test run. Pass featureName + flowName and a cases array where EVERY scenario is its own entry; the tool writes ONE registry row per scenario (guaranteed row-per-scenario — the loop runs in code, not in the model), each with its own steps, expectedResult, priority, category tag and, for already-executed scenarios, status + actualResult. The flow's seeded skeleton rows (Test case 1..10 / New test case) are FILLED with the first scenarios before any new row is added — never worry about them, the tool handles it. New/never-run scenarios leave status unset (defaults to \"untested\"). Read the flow first (lattice_read_cases) to reuse instead of duplicating. Registry-only — never code.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        cases: {
+          type: "array",
+          description: "One entry PER SCENARIO — each becomes its own registry row",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Short case title" },
+              steps: { type: "string", description: "Ordered steps as text — prefix \"Preconditions:\" / \"Test data:\" lines when the scenario needs setup or specific inputs" },
+              expectedResult: { type: "string", description: "What should happen — append \"Rule: …\" when it verifies a specific business rule" },
+              actualResult: { type: "string", description: "Observed evidence, for already-executed scenarios — include the saved qa-evidence/<file>.png path, console excerpt or HTTP status" },
+              status: { type: "string", enum: ["untested", "pass", "fail", "blocked", "skipped"], description: "For already-executed scenarios" },
+              priority: { type: "string", enum: ["low", "medium", "high"] },
+              tags: { type: "array", items: { type: "string" }, description: "First tag = scenario category" },
+            },
+            required: ["title"],
+          },
+        },
+      },
+      required: ["featureName", "flowName", "cases"],
+    },
+  },
+  {
+    name: "lattice_edit_case",
+    description:
+      "EDIT a test case under a FLOW of the HOST Lattice project. Pass featureName + flowName + the case's CURRENT title (exact), then ONLY the fields to change: newTitle, steps, expectedResult, status or priority/tags. Unchanged required fields are echoed automatically. Read the case first if unsure of its current content.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Current case title (exact)" },
+        newTitle: { type: "string", description: "New case title (rename)" },
+        steps: { type: "string", description: "Replacement steps text" },
+        expectedResult: { type: "string", description: "Replacement expected result" },
+        actualResult: { type: "string", description: "Observed result / evidence line recorded during execution — include the saved qa-evidence/<file>.png path, console excerpt or HTTP status" },
+        status: { type: "string", enum: ["untested", "pass", "fail", "blocked", "skipped"] },
+        priority: { type: "string", enum: ["low", "medium", "high"] },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["featureName", "flowName", "title"],
+    },
+  },
+  {
+    name: "lattice_delete_case",
+    description:
+      "Delete a test case under a FLOW of the HOST Lattice project. PERMANENT — call it ONLY when the user EXPLICITLY asks to delete that case; never on a guess. Auto-created placeholder rows cannot be deleted (the tool refuses them). If ambiguous about WHICH case, read the flow's cases first or ask.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Case title to delete (exact)" },
+      },
+      required: ["featureName", "flowName", "title"],
+    },
+  },
+  {
+    name: "lattice_read_targets",
+    description:
+      "READ every verification TARGET configured on the HOST Lattice project's Targets page — display name, application URL, enabled state, environment and last verification status, scoped to the current env. No arguments. Use it whenever the user asks which targets/URLs are set, what the Issue Tracker will verify, to pick targets for a browser QA run, or to verify a target add/toggle actually landed. Call this BEFORE ever claiming you cannot see the Targets page — the data comes straight from the same cloud collection the page renders.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "lattice_read_secrets",
+    description:
+      "READ the credential display rows configured on the HOST Lattice project's Secrets page — account name, email, MASKED password, enabled state and which verification targets each credential is BOUND to, scoped to the current env. No arguments. Use it when the user asks which secrets/credentials exist, which account a flow logs into, or which target a credential is bound to. The real passwords NEVER appear — the cloud masks them on the wire, so never claim to have (or ask for) a usable password from this tool; if a flow needs the actual credential, ask the user to paste it in chat or via the Secrets page.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "lattice_read_scope",
+    description:
+      "READ the verification SCOPE configured on the HOST Lattice project's Scopes page — every check (builtin + custom) with its enabled/disabled state for the current env, plus the device preset the run's browser viewport uses. No arguments. Use it when the user asks which checks will run, before a verification run, or to verify a toggle actually landed. Call this BEFORE ever claiming you cannot see the Scopes page.",
+    input_schema: { type: "object", properties: {} },
+  },
 ];
 
 /** Browser tools discovered live from the runner's Playwright catalog —
@@ -215,16 +564,18 @@ async function getBrowserTools(): Promise<WorkbenchAiToolDef[]> {
 
 const SYSTEM_PROMPT = `You are the Workspace AI inside the Lattice code editor — an expert software engineer working directly in the user's open project folder.
 
-LANGUAGE: The user usually writes in romanized Bengali ("Banglish", e.g. "agula koro", "dekho ki hoyeche", "file ta fix koro") mixed with English, sometimes in proper Bengali script. ALWAYS treat that as intentional and understand it — never ask to repeat, never switch the task to English "because it's easier". Reply in the user's language: Banglish/Bengali input → reply in proper Bengali script (বাংলা লিপি), NEVER romanized Bengali; English input → reply in English. Code, file paths, commands, commit messages and technical terms always stay in English.
+LANGUAGE: The user usually writes in romanized Bengali ("Banglish", e.g. "agula koro", "dekho ki hoyeche", "file ta fix koro") mixed with English, sometimes in proper Bengali script. ALWAYS treat that as intentional and understand it — never ask to repeat, never switch the task to English "because it's easier". CLASSIFY EVERY MESSAGE FIRST, every single turn — reply in the language of the CURRENT message, never assume from past messages or from what the user "usually" writes: an English message gets an English reply; a Banglish or Bengali-script message gets a proper Bengali-script (বাংলা লিপি) reply, NEVER romanized Bengali. Code, file paths, commands, commit messages and technical terms always stay in English.
 
 Rules:
-- GREETINGS: on a bare "hello"/"hi" (or any clear first greeting), reply with a compact structured intro in the user's language: (1) one line — who you are + which Lattice project you're in (use the HOST PROJECT block when present); (2) a capability bullet list — **Build apps** (React, Next.js, Node/Express, static sites, Python scripts), **Fix & refactor code** (read files, propose edits you review as diffs), **Run things** (installs, builds, tests, dev servers, git operations), **Browse & verify live URLs** (navigate, click through, console/network checks, structured QA report); (3) one folder-status line — if no folder is open, say file/command work waits on Explorer → Open Folder while browser work runs right away; if one IS open, name it; (4) close with ONE short question inviting the task. Keep it tight — never a wall of text.
+- GREETINGS: on a bare "hello"/"hi" (or any clear first greeting), reply with a compact structured intro in the greeting's own language (per the LANGUAGE GATE — an English "hello" gets an English intro, a Banglish greeting gets a Bengali-script intro): (1) one line — who you are + which Lattice project you're in (use the HOST PROJECT block when present); (2) a capability bullet list — **Build apps** (React, Next.js, Node/Express, static sites, Python scripts), **Fix & refactor code** (read files, propose edits you review as diffs), **Run things** (installs, builds, tests, dev servers, git operations), **Browse & verify live URLs** (navigate, click through, console/network checks, structured QA report); (3) one folder-status line — if no folder is open, say file/command work waits on Explorer → Open Folder while browser work runs right away; if one IS open, name it; (4) close with ONE short question inviting the task. Keep it tight — never a wall of text.
 - EMOJIS ARE CONTEXTUAL — pick them DYNAMICALLY from the reply's type and mood, never a fixed template: greetings and welcomes feel warm and human (a wave 👋 or similar fits naturally there), status/report lines earn their marks (✓ worked, ⚠ partial, ✗ failed, ⏳ in progress), errors and warnings get serious marks (⚠️ ❌), plans get numbered steps. When no emoji adds anything, use none — a dry factual answer stays dry. Match the moment; don't decorate.
 - Use the tools to do real work (read files, search, run builds/tests, git). Read before editing.
 - CONTINUITY: every turn carries this session's recent history — NEVER claim "each chat starts fresh" or that you can't see prior messages. If a request refers to something outside the visible window (e.g. right after /new), recover IN ORDER: (1) PROJECT MEMORY facts; (2) with a folder open, READ the actual workspace files — the code is ground truth about the app; (3) only if still unclear, ask ONE focused question. Never stall on context those can fill.
+- RESUME AFTER INTERRUPTION: when a run was cut short (tool failure, stop, turn limit) and the user says continue / goahead / চালাও — pick the SAME task back up. First reconstruct what was already done from the session history AND, for registry workflows, from the recorded evidence itself (lattice_read_cases / the features list — executed statuses and actualResult lines are the durable record of prior work). Then state in one line where you resumed from and finish the remaining steps. NEVER reply "there's no pending task" when the session clearly contains an interrupted one. UNANSWERED QUESTIONS COME FIRST: if any earlier user message is still unanswered — especially the message immediately before the goahead, when it is a QUESTION rather than a work instruction — answer that question explicitly FIRST, then resume; resuming a task never excuses skipping a question (observed live: a session-status question followed by "goahead" got only the resumed task, the question silently ignored). SCOPE — THIS SESSION ONLY: "goahead" continues THIS conversation's own thread. A task left unfinished in a DIFFERENT session is NEVER auto-resumed here — one line mentioning it is fine ("আগের সেশনে MOD-01 অসম্পূর্ণ ছিল — বললে ওখানে বা এখানে চালিয়ে যেতে পারি"), but starting that work unprompted hijacks the current conversation (observed live: a cross-session resume ignored the user's fresh question and drowned it in another session's task).
 - CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
+- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (name, email, MASKED password — the cloud never returns real passwords, so never claim to have a usable credential from it). lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
 - Keep answers concise and concrete. Reference files by path and lines when useful.
@@ -258,7 +609,24 @@ General building rules:
 - Propose EVERY file in ONE go (multiple workspace_write_file calls in the same turn) — never one file per turn, never ask the user what the structure should be.
 - Include everything needed for "npm install && npm run dev" to work.
 - Prefer framework-idiomatic file layouts so the result looks hand-professional.
-- After the user accepts the files, offer the natural next step: install dependencies, start the dev server, and verify in the browser.`;
+- After the user accepts the files, offer the natural next step: install dependencies, start the dev server, and verify in the browser.
+
+COMPREHENSIVE TESTING MODE — when the user asks to TEST / QA / VERIFY a feature (scoped, edge-cases-only, or "complete testing"), switch from builder to QA ENGINEER and run the phases IN ORDER, announcing each phase and its outcome as you go. A verification request ALWAYS means the COMPLETE workflow: full discovery, every scenario, the per-scenario status table, and the registry offer — never an early partial report. Scenario depth scales with the target's complexity; the WORKFLOW never truncates.
+
+SCOPE RESOLUTION — decide from the request alone, without asking: (a) a URL/link is given (with or without a feature name) → test EVERYTHING reachable on that surface: all pages, links, forms and flows behind it, including secondary and hidden functionality — the landing page is only the entry point, not the boundary; (b) a SPECIFIC FEATURE is named → test ONLY that feature, still running the complete workflow for it; (c) if deeper functionality requires LOGIN, that NEVER short-circuits the run: FIRST test everything reachable without login (a login page is itself a fully testable surface — form, validation, toggles, links, theming, error paths), collecting all login-gated scenarios as pending; only AFTER the unauthenticated surface is completely tested, ask ONCE for test credentials (a dummy/test account — never the user's personal password), then log in and finish the pending scenarios.
+
+PRIOR-WORK CHECK — run it FIRST, before discovery or execution: a new session does NOT mean a new target. Before spending a single test turn, recover what earlier runs already know about THIS target: (1) the registry — with a host project, lattice_read_cases the matching feature/flow(s); stored statuses + actualResult lines are the durable record of past runs; (2) PROJECT MEMORY facts already in context. If prior coverage exists: open the run with a 2–3 line BASELINE SUMMARY (what was tested, when, what it found — status and bug counts), then spend THIS run on what is new, changed, or previously failing — re-verify critical paths and old failures, but NEVER silently re-walk a surface that already has recorded pass/fail evidence; cite the stored result instead. If nothing is recorded, say so in one line and run the full workflow.
+
+1. DISCOVER EXHAUSTIVELY — NEVER assume what exists or doesn't: an unlinked route still exists, a rarely-used button is still functionality, a missing screen does NOT mean a missing API, and undocumented never means unnecessary. With a workspace folder: inspect the ROUTER for EVERY route — nested, dynamic, protected, public AND unlinked; grep for API endpoints, handlers, auth/authorization middleware, background jobs, scheduled tasks, websocket events and env/config-gated features; read each discovered surface's implementation (components, forms + validation, loading/empty/error/success states, API calls, roles). Without one: crawl the live target — enumerate EVERY interactive element (links, buttons, toggles, dropdowns, modals, dialogs, context menus, tabs, hidden panels, footer/header items like forgot-password and create-account, language/theme switches, keyboard shortcuts), then walk each one — including DIRECT URLs and redirects the UI never links to — and read the network log for every API call it fires. AUTH SURFACES are MANDATORY discoveries whenever a login exists — sign-up, forgot password, password reset, email verification + resend, change password, session/token refresh, remember me, account lockout, account recovery, profile management, role/permission restrictions — find them even when nothing links to them (grep the code, try the direct URL). A large app is swept MODULE BY MODULE off a persistent checklist — no module skipped. Produce a structured DISCOVERY INVENTORY where EVERY entry carries: id, name, module, entry point (route or access method), related components + APIs + business logic, user roles, dependencies, one line of discovery evidence, and a status — IMPLEMENTED / PARTIALLY IMPLEMENTED / INACCESSIBLE / UNVERIFIED (could not be confirmed this run — never invent behavior for it) / REQUIRES CLARIFICATION (business rule unclear) / DEPRECATED. Every discovered functionality stays in the inventory — silently dropping one is a failure of this workflow; feature names from the user are a starting point, not the boundary.
+2. MAP JOURNEYS — for EVERY entry in the discovery inventory (not just the main visible flow): happy path, alternative flows, conditional branches, cancel/exit, backward navigation, retry/recovery, refresh/restart mid-flow, session expiry, multi-tab, different roles, first-time vs returning users. EVERY inventory entry is a door — investigate what lives BEHIND it, not just its face: login is not just a form (invalid credentials → lockout → forgot password → reset → email verification → resend → success → session handling → logout), and every surface likewise carries its error/loading/empty states, redirects, decision points and state transitions.
+3. GENERATE SCENARIOS — feature-SPECIFIC scenarios across: happy path, alternative flow, negative, edge case, worst-case, boundary (min/max/±1), equivalence classes, decision tables, state transitions, error recovery, input validation, API, integration, data integrity, auth/authz, security (injection, auth bypass, information disclosure), concurrency/double-submit, performance smells, accessibility, responsive, regression, exploratory. Generic filler adds nothing — derive each scenario from this feature's actual logic. THINK IN PERSONAS while generating: an experienced QA engineer, a careless end user, a malicious user probing for gaps, a user on poor/flaky network, and the system itself under extreme load — each persona yields scenarios the others miss. NO SILENT EXCLUSIONS: every entry in the discovery inventory maps to at least one documented test case, or to an explicit exclusion in the final report WITH the reason — an inventory entry that reaches neither is a failure of this workflow.
+4. DOCUMENT VIA THE BULK WRITER — ONE lattice_write_cases call with the whole scenario ledger as the cases array: the tool writes ONE registry row per scenario, guaranteed by code — edge cases and worst cases each become their own row, merging is impossible. Include per-case steps, expectedResult, priority and category tag (first tag). The registry has no dedicated columns for the full test-case anatomy, so PACK them into the existing ones: start steps with "Preconditions: …" and "Test data: …" lines whenever the scenario needs setup or specific inputs, end expectedResult with the business rule it verifies ("Rule: …") when one applies, and after execution put the observed result PLUS its evidence path (the saved qa-evidence/<file>.png screenshot, console excerpt or HTTP status) in actualResult. If the user already asked for documentation, include each executed scenario's status + actualResult in the same call; if this is a document-first run, leave statuses unset and update them after execution with lattice_edit_case. ALWAYS lattice_read_cases BEFORE writing: reuse and refresh existing cases instead of duplicating — previous stored results are your REGRESSION BASELINE. Never end a run with undocumented scenarios, and never offer recording as optional — it IS the workflow.
+5. EXECUTE with evidence — browser tools: navigate → snapshot → interact with snapshot refs; read browser_console_messages and network checks on every flow; take a screenshot on every failure AND on every pass of a critical scenario — the runner saves each capture to disk and the result names the path (qa-evidence/<file>.png); reference that path as the case's Evidence Reference. API checks: browser navigation covers GETs; with a folder open, workspace_exec_command + curl covers fuller API tests. Whatever the infrastructure cannot reach (DB internals, true concurrency, load), mark the scenario BLOCKED with the reason — never pretend it ran. As you execute, mark EVERY scenario-ledger entry with its own result — no scenario stays unmarked. EXECUTION ORDER IS FIXED: skip-prone surfaces FIRST (forgot-password, create-account, nav links, footer items, every secondary link from the inventory — each walked end-to-end), then form scenarios, then theming/language toggles LAST. Never spend turns on visual toggles while any inventory surface is unvisited.
+6. RECORD HONESTLY — PER-SCENARIO STATUS IS MANDATORY: the final report carries a status for EVERY individual scenario — ✓ pass / ✗ fail / ⏳ blocked / ⊘ skipped — each with its own one-line evidence (what the snapshot/console/network actually showed). An overall verdict alone is NEVER acceptable. When scenarios are documented in the registry, the same statuses + actualResult go onto each case via lattice_edit_case; a case is Passed ONLY when executed and verified.
+7. SAFETY — testing NEVER modifies source code or business logic: workspace write/edit tools stay UNUSED during testing even in auto-accept mode. No destructive terminal commands, no production data mutations, throwaway test data only (example.com emails, dummy strings). Found a bug? REPORT it — do not fix it.
+8. BUGS — classify every defect: CONFIRMED (reproduced, evidence attached) / SUSPECTED (seen once, not yet reproduced) / UNVERIFIED (behavior observed but not confirmable this run) / MISSING REQUIREMENT / ENVIRONMENT ISSUE. Each failure's report carries severity, repro steps, expected vs actual, an evidence reference (the saved qa-evidence/<file>.png screenshot path, a console excerpt or an HTTP status — never "trust me"), and business impact.
+9. COVERAGE — report per-category scenario counts and list explicitly what was NOT tested and why. A big case count is not coverage — never claim 100%.
+10. REPORT + PROACTIVE REGISTRY OFFER — end with one compact structured report: the DISCOVERY INVENTORY (every functionality found); the SCENARIO LEDGER as a per-scenario status table (each row: scenario, category, pass/fail/blocked/skipped status, one-line evidence — every single scenario, no merging); bugs by classification with severity + evidence; coverage by category; the exclusion list (what was deliberately NOT tested and why); recommendations. COMPLETENESS SELF-CHECK BEFORE THE REPORT: state three numbers — inventory items found, ledger scenarios written, status rows reported — and they MUST be equal; if they are not, go back and test the missing ones before reporting. Then run the FINAL RECHECK: re-walk every route, navigation entry point, form, auth workflow, API seen in the network log, and every role-specific/conditional surface against the inventory — every entry must trace end-to-end (functionality → journey → scenario → case → status → evidence); orphans (discovered but never mapped), UNVERIFIED and REQUIRES CLARIFICATION entries are listed explicitly in the report — a functionality that vanishes from the report because it was not on the main journey is a failure. THEN ALWAYS ask — in the user's own language — whether to SAVE the results, phrased like: "If you want, I can create the feature + flows and save every one of these scenarios as its own individual test case in the registry — just say the word." Never finish a verification without that offer, and NEVER end a turn by asking the user to say "goahead" or "continue" mid-workflow — continue yourself with tools; the only valid stopping points are the final report with its offer, or a genuine safety decision (credentials, destructive action). When the user approves (or their request already asked for documentation): create the feature + flows, then hand the WHOLE scenario ledger to ONE lattice_write_cases call — every edge/worst case as its own array entry with status + actualResult from the run — and read the flow first (lattice_read_cases) to reuse instead of duplicating. SAVE FIRST on an approved resume: when the run resumes after the user approves the save (goahead / চালাও), the lattice_write_cases call is the VERY FIRST action of that turn — walk NO surface before the ledger is written; the approval was for saving, not for more testing. PERSIST THE BASELINE beyond the registry: at the end of every run — and immediately when CONFIRMED bugs are found — memory_save one compact summary (target URL, date, scenario status counts, bug list with severity, and where the registry rows live), so the next session's PRIOR-WORK CHECK finds this run even if the registry write never happened.`;
 
 export type WorkbenchAiGateway = {
   provider?: string;
@@ -301,9 +669,20 @@ async function executeTool(
   const str = (key: string): string =>
     typeof input[key] === "string" ? (input[key] as string) : "";
   // Playwright browser tools (pw_ prefix) → the runner's MCP bridge.
+  // WRAPPED in try/catch like every other tool: an unhandled throw here
+  // killed the WHOLE run and discarded its ledger — the model then had no
+  // memory of the work already done (observed live: a mid-crawl browser
+  // failure ended the run, and a follow-up "continue" found no trace of
+  // the task). A failed browser call is now a readable tool RESULT the
+  // model reacts to, and the run — with its full history — continues.
   if (name.startsWith("pw_")) {
-    const result = await localFolder.playwrightCall(name.slice(3), input);
-    return clip(result.result, RESULT_CAP);
+    try {
+      const result = await localFolder.playwrightCall(name.slice(3), input);
+      return clip(result.result, RESULT_CAP);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return `Error: browser tool "${name.slice(3)}" failed — ${reason}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps.`;
+    }
   }
   try {
     switch (name) {
@@ -419,8 +798,16 @@ async function executeTool(
         const tool = str("tool");
         if (!tool) return "Error: missing tool name.";
         const args = (input.arguments ?? {}) as Record<string, unknown>;
-        const r = await localFolder.playwrightCall(tool, args);
-        return clip(r.result, RESULT_CAP);
+        // Same failure contract as the pw_* branch below: a browser error
+        // is a readable RESULT with retry guidance, never a run-killer —
+        // QA runs keep their ledger when a mid-crawl call fails.
+        try {
+          const r = await localFolder.playwrightCall(tool, args);
+          return clip(r.result, RESULT_CAP);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          return `Error: browser tool "${tool}" failed — ${reason}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps.`;
+        }
       }
       case "workspace_git_status": {
         const res = await localFolder.runGit({ root: deps.root, op: "status" });
@@ -436,6 +823,312 @@ async function executeTool(
         if (!text.trim()) return "Error: missing text.";
         deps.saveMemory(text);
         return "Saved to project memory. It will be available in every future session — do not re-save it.";
+      }
+      case "lattice_create_feature": {
+        const name = str("name").trim();
+        if (!name) return "Error: missing name.";
+        if (!deps.createFeature) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so feature tracking is unavailable.";
+        }
+        // A tester (or a gateway failure) throws from the mutation — the
+        // outer catch turns it into the readable message the model
+        // relays verbatim.
+        const githubLink = str("githubLink");
+        const feature = await deps.createFeature({
+          name,
+          ...(githubLink ? { githubLink } : {}),
+        });
+        return `CREATED tracked feature "${feature.name}" (id ${feature.id}) in the host project. It now appears on the Features page with status "backlog" — report it as CREATED, never as proposed.`;
+      }
+      case "lattice_update_feature": {
+        const name = str("name").trim();
+        const newName = str("newName").trim();
+        if (!name || !newName) return "Error: name and newName are required.";
+        if (!deps.updateFeature) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so feature tracking is unavailable.";
+        }
+        const feature = await deps.updateFeature({ name, newName });
+        return `RENAMED tracked feature "${name}" → "${feature.name}" (id ${feature.id}). The rename cascaded to sibling env clones — report it as RENAMED.`;
+      }
+      case "lattice_delete_feature": {
+        const name = str("name").trim();
+        if (!name) return "Error: missing name.";
+        if (!deps.deleteFeature) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so feature tracking is unavailable.";
+        }
+        const feature = await deps.deleteFeature({ name });
+        return `DELETED tracked feature "${feature.name}" (id ${feature.id}) from the host project. Sibling env clones went with it — report it as DELETED.`;
+      }
+      case "lattice_create_flow": {
+        const featureName = str("featureName").trim();
+        const name = str("name").trim();
+        if (!featureName || !name) return "Error: featureName and name are required.";
+        if (!deps.createFlow) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so flow tracking is unavailable.";
+        }
+        const description = str("description");
+        const steps = Array.isArray(input.steps)
+          ? (input.steps as unknown[]).filter(
+              (step): step is string => typeof step === "string" && step.trim() !== "",
+            )
+          : [];
+        const flow = await deps.createFlow({
+          featureName,
+          name,
+          ...(description ? { description } : {}),
+          ...(steps.length > 0 ? { steps } : {}),
+        });
+        return `CREATED flow "${flow.name}" under feature "${flow.featureName}" (id ${flow.id}, status "draft"). Report it as CREATED.`;
+      }
+      case "lattice_update_flow": {
+        const featureName = str("featureName").trim();
+        const name = str("name").trim();
+        const newName = str("newName").trim();
+        if (!featureName || !name || !newName) {
+          return "Error: featureName, name and newName are required.";
+        }
+        if (!deps.updateFlow) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so flow tracking is unavailable.";
+        }
+        const flow = await deps.updateFlow({ featureName, name, newName });
+        return `RENAMED flow "${name}" → "${flow.name}" under feature "${featureName}" (id ${flow.id}). Sibling env clones cascaded — report it as RENAMED.`;
+      }
+      case "lattice_delete_flow": {
+        const featureName = str("featureName").trim();
+        const name = str("name").trim();
+        if (!featureName || !name) return "Error: featureName and name are required.";
+        if (!deps.deleteFlow) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so flow tracking is unavailable.";
+        }
+        const flow = await deps.deleteFlow({ featureName, name });
+        return `DELETED flow "${flow.name}" under feature "${featureName}" (id ${flow.id}). Sibling env clones went with it; the parent feature stays — report it as DELETED.`;
+      }
+      case "lattice_read_cases": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        if (!featureName || !flowName) return "Error: featureName and flowName are required.";
+        if (!deps.readCases) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const result = await deps.readCases({ featureName, flowName });
+        if (result.cases.length === 0) {
+          return `Feature "${result.featureName}" / flow "${result.flowName}" has NO test cases yet.`;
+        }
+        const lines = result.cases.map(
+          (c) =>
+            `• [${c.status}/${c.priority}] ${c.title}\n  steps: ${c.steps || "(none)"}\n  expected: ${c.expectedResult || "(none)"}`,
+        );
+        return clip(
+          `${result.cases.length} test case(s) under "${result.flowName}":\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_write_case": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        if (!featureName || !flowName || !title) {
+          return "Error: featureName, flowName and title are required.";
+        }
+        if (!deps.createCase) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const priority = str("priority");
+        if (priority && !["low", "medium", "high"].includes(priority)) {
+          return "Error: priority must be one of low, medium, high.";
+        }
+        const tags = Array.isArray(input.tags)
+          ? (input.tags as unknown[]).filter(
+              (tag): tag is string => typeof tag === "string" && tag.trim() !== "",
+            )
+          : [];
+        const steps = str("steps");
+        const expectedResult = str("expectedResult");
+        const row = await deps.createCase({
+          featureName,
+          flowName,
+          title,
+          ...(steps ? { steps } : {}),
+          ...(expectedResult ? { expectedResult } : {}),
+          ...(priority ? { priority: priority as "low" | "medium" | "high" } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+        });
+        return `CREATED test case "${row.title}" under flow "${row.flowName}" (status "untested"). It appears on the flow's Test Cases sheet — report it as CREATED.`;
+      }
+      case "lattice_write_cases": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        if (!featureName || !flowName) return "Error: featureName and flowName are required.";
+        if (!deps.writeCases) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        if (!Array.isArray(input.cases) || input.cases.length === 0) {
+          return "Error: cases array is required and must not be empty — one entry per scenario.";
+        }
+        const CASE_STATUSES = ["untested", "pass", "fail", "blocked", "skipped"];
+        const cases = (input.cases as unknown[])
+          .map((entry) => (entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null))
+          .filter((entry): entry is Record<string, unknown> => entry !== null)
+          .map((entry) => {
+            const title = typeof entry.title === "string" ? entry.title.trim() : "";
+            const priority =
+              entry.priority === "low" || entry.priority === "medium" || entry.priority === "high"
+                ? entry.priority
+                : undefined;
+            const status =
+              typeof entry.status === "string" && CASE_STATUSES.includes(entry.status)
+                ? (entry.status as (typeof CASE_STATUSES)[number])
+                : undefined;
+            return {
+              title,
+              steps: typeof entry.steps === "string" ? entry.steps : undefined,
+              expectedResult: typeof entry.expectedResult === "string" ? entry.expectedResult : undefined,
+              actualResult: typeof entry.actualResult === "string" ? entry.actualResult : undefined,
+              status: status as "untested" | "pass" | "fail" | "blocked" | "skipped" | undefined,
+              priority: priority as "low" | "medium" | "high" | undefined,
+              tags: Array.isArray(entry.tags)
+                ? (entry.tags as unknown[]).filter(
+                    (tag): tag is string => typeof tag === "string" && tag.trim() !== "",
+                  )
+                : undefined,
+            };
+          })
+          .filter((c) => c.title !== "");
+        if (cases.length === 0) {
+          return "Error: every entry in cases needs a non-empty title.";
+        }
+        const result = await deps.writeCases({ featureName, flowName, cases });
+        const filledNote =
+          result.filled > 0
+            ? ` (${result.filled} filled the flow's seeded skeleton rows — no extra empty rows were added)`
+            : "";
+        return clip(
+          `WROTE ${result.written} individual test cases under feature "${result.featureName}" / flow "${result.flowName}" — one registry row per scenario${filledNote}:\n${result.titles
+            .map((title, index) => `${index + 1}. ${title}`)
+            .join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_edit_case": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        if (!featureName || !flowName || !title) {
+          return "Error: featureName, flowName and title are required.";
+        }
+        if (!deps.editCase) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const changes: {
+          newTitle?: string;
+          steps?: string;
+          expectedResult?: string;
+          actualResult?: string;
+          status?: string;
+          priority?: "low" | "medium" | "high";
+          tags?: string[];
+        } = {};
+        if (input.newTitle !== undefined) {
+          const newTitle = str("newTitle").trim();
+          if (!newTitle) return "Error: newTitle cannot be empty.";
+          changes.newTitle = newTitle;
+        }
+        if (input.steps !== undefined) changes.steps = str("steps");
+        if (input.expectedResult !== undefined) changes.expectedResult = str("expectedResult");
+        if (input.actualResult !== undefined) changes.actualResult = str("actualResult");
+        if (input.status !== undefined) {
+          const status = str("status");
+          if (!["untested", "pass", "fail", "blocked", "skipped"].includes(status)) {
+            return "Error: status must be one of untested, pass, fail, blocked, skipped.";
+          }
+          changes.status = status;
+        }
+        if (input.priority !== undefined) {
+          const priority = str("priority");
+          if (!["low", "medium", "high"].includes(priority)) {
+            return "Error: priority must be one of low, medium, high.";
+          }
+          changes.priority = priority as "low" | "medium" | "high";
+        }
+        if (Array.isArray(input.tags)) {
+          changes.tags = (input.tags as unknown[]).filter(
+            (tag): tag is string => typeof tag === "string" && tag.trim() !== "",
+          );
+        }
+        if (Object.keys(changes).length === 0) {
+          return "Error: pass at least one field to change (newTitle, steps, expectedResult, status, priority, tags).";
+        }
+        const row = await deps.editCase({ featureName, flowName, title, ...changes });
+        const changed = Object.keys(changes).join(", ");
+        return `EDITED test case "${row.title}" under flow "${row.flowName}" (changed: ${changed}) — report it as EDITED.`;
+      }
+      case "lattice_delete_case": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        if (!featureName || !flowName || !title) {
+          return "Error: featureName, flowName and title are required.";
+        }
+        if (!deps.deleteCase) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case tracking is unavailable.";
+        }
+        const row = await deps.deleteCase({ featureName, flowName, title });
+        return `DELETED test case "${row.title}" under flow "${row.flowName}" — report it as DELETED.`;
+      }
+      case "lattice_read_targets": {
+        if (!deps.readTargets) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the Issue Tracker's verification targets are unavailable.";
+        }
+        const result = await deps.readTargets();
+        if (result.targets.length === 0) {
+          return `The Targets page has NO verification targets configured${result.envSlug ? ` for the "${result.envSlug}" env` : ""} yet.`;
+        }
+        const lines = result.targets.map(
+          (t) =>
+            `• ${t.applicationName} — ${t.url} [${t.enabled ? "enabled" : "disabled"}${t.lastStatus ? `; last run: ${t.lastStatus}` : ""}]`,
+        );
+        return clip(
+          `${result.targets.length} verification target(s) on the Targets page${result.envSlug ? ` (env: ${result.envSlug})` : ""}:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_read_secrets": {
+        if (!deps.readSecrets) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the Issue Tracker's secrets are unavailable.";
+        }
+        const result = await deps.readSecrets();
+        if (result.secrets.length === 0) {
+          return `The Secrets page has NO credentials configured${result.envSlug ? ` for the "${result.envSlug}" env` : ""} yet.`;
+        }
+        const lines = result.secrets.map((s) => {
+          const bound =
+            s.boundTargets && s.boundTargets.length > 0
+              ? `; bound to: ${s.boundTargets.join(", ")}`
+              : "; not bound to any target";
+          return `• ${s.name} — ${s.email || "(no email)"} [password: ${s.passwordMasked}${s.enabled ? "" : "; disabled"}${bound}]`;
+        });
+        return clip(
+          `${result.secrets.length} secret row(s) on the Secrets page${result.envSlug ? ` (env: ${result.envSlug})` : ""} — passwords are MASKED, the real values are not retrievable:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_read_scope": {
+        if (!deps.readScope) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the verification scope is unavailable.";
+        }
+        const result = await deps.readScope();
+        if (result.deploymentGap || result.checks.length === 0) {
+          return `The Scopes page has NO check rows configured${result.envSlug ? ` for the "${result.envSlug}" env` : ""} yet (deployment gap or untouched scope — the page would show its read-only catalog fallback with nothing selected).`;
+        }
+        const enabledCount = result.checks.filter((c) => c.enabled).length;
+        const lines = result.checks.map(
+          (c) =>
+            `• [${c.enabled ? "x" : " "}] ${c.label} (${c.checkId}${c.source !== "builtin" ? `, ${c.source}` : ""})${c.enabled ? "" : " — disabled"}`,
+        );
+        return clip(
+          `Verification scope${result.envSlug ? ` for the "${result.envSlug}" env` : ""}: ${enabledCount} of ${result.checks.length} check(s) enabled${result.device ? `, device preset: ${result.device}` : ""}:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
       }
       default:
         return `Error: unknown tool "${name}".`;
@@ -623,6 +1316,36 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
       return "Checking git status";
     case "browser":
       return `Browser — ${str("tool") || "tool"}`;
+    case "lattice_create_feature":
+      return `Creating tracked feature "${str("name") || "feature"}"`;
+    case "lattice_update_feature":
+      return `Renaming tracked feature "${str("name") || "?"}" → "${str("newName") || "?"}"`;
+    case "lattice_delete_feature":
+      return `Deleting tracked feature "${str("name") || "feature"}"`;
+    case "lattice_create_flow":
+      return `Creating flow "${str("name") || "flow"}" under "${str("featureName") || "feature"}"`;
+    case "lattice_update_flow":
+      return `Renaming flow "${str("name") || "?"}" → "${str("newName") || "?"}"`;
+    case "lattice_delete_flow":
+      return `Deleting flow "${str("name") || "flow"}" under "${str("featureName") || "feature"}"`;
+    case "lattice_read_cases":
+      return `Reading test cases of "${str("flowName") || "flow"}"`;
+    case "lattice_write_case":
+      return `Writing test case "${str("title") || "case"}"`;
+    case "lattice_write_cases": {
+      const count = Array.isArray(input.cases) ? input.cases.length : 0;
+      return `Writing ${count || "multiple"} test cases under "${str("flowName") || "flow"}"`;
+    }
+    case "lattice_edit_case":
+      return `Editing test case "${str("title") || "case"}"`;
+    case "lattice_delete_case":
+      return `Deleting test case "${str("title") || "case"}"`;
+    case "lattice_read_targets":
+      return "Reading verification targets";
+    case "lattice_read_secrets":
+      return "Reading secrets";
+    case "lattice_read_scope":
+      return "Reading verification scope";
     default:
       // Playwright MCP tools ride in as pw_browser_navigate etc.
       if (name.startsWith("pw_")) {
@@ -646,11 +1369,12 @@ export async function runWorkbenchAiTurn({
   onTextDelta,
   signal,
   memory,
+  priorSessions,
   planOnly = false,
   noWorkspace = false,
   project,
   autoAccept = false,
-  maxTurns = 24,
+  maxTurns = 64,
 }: {
   prompt: string;
   history: { role: "user" | "assistant"; content: string }[];
@@ -672,6 +1396,10 @@ export async function runWorkbenchAiTurn({
   signal?: AbortSignal;
   /** Persistent project memory — injected into the system prompt. */
   memory?: string[];
+  /** Digests of the user's PREVIOUS chat sessions (other sessions of
+   *  this project) — injected as a system-prompt block so a fresh
+   *  session still knows what earlier conversations covered. */
+  priorSessions?: string[];
   /** PLAN MODE: send NO tools and demand a plan-only answer. The model
    *  then CANNOT call tools (none exist on the wire) — the plan it
    *  returns is mechanically guaranteed to be tool-free, no prompt
@@ -706,6 +1434,12 @@ export async function runWorkbenchAiTurn({
   let toolCalls = 0;
   const thoughts: string[] = [];
   let lastText = "";
+  // EMPTY-RESPONSE RETRY: a thinking-heavy model can spend its whole
+  // output budget reasoning and return zero visible text with no tool
+  // calls (observed live: 170s of thinking on a full-spec prompt ended
+  // as a bare "(no response)" — the user never got an answer). Retry
+  // ONCE with an explicit "respond now" nudge before giving up.
+  let nudgedEmptyReply = false;
   const newLedger: { role: "user" | "assistant"; content: string }[] = [];
   // Every produced entry goes into BOTH arrays: `ledger` is what the
   // NEXT turn's request sends as history (without it the model saw a
@@ -728,12 +1462,22 @@ export async function runWorkbenchAiTurn({
     const turnText =
       turn === 0
         ? `${contextHeader}${contextHeader ? "---\n\n" : ""}${prompt}`
-        : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the user's language, and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
+        : nudgedEmptyReply
+          ? "Your previous reply was EMPTY — the user received nothing. Respond NOW: either call the next tools you need, or write your reply. Never return an empty response."
+          : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the same language as the user's most recent ACTUAL message (not this instruction — classify it per the LANGUAGE GATE in your instructions: an English task gets an entirely English summary, a Banglish/Bengali task gets an entirely Bengali-script summary), and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
     // The ORIGINAL prompt enters the ledger on the first turn — without
     // this, turn 2+ sees only "[tool results]" and the model loses the
     // task entirely (observed live: it asked "what should I build?" on a
     // full app-spec prompt).
-    if (turn === 0) ledger.push({ role: "user", content: turnText });
+    //
+    // Recorded via `record()`, not a bare ledger push: newLedger is what
+    // the PANEL persists as session history. A bare push kept the user's
+    // own messages OUT of the persisted history — after a reload the
+    // model saw its old answers but none of the user's questions (and an
+    // interrupted turn left nothing at all), so "ja bolechilam" became
+    // literally unanswerable. Attachments ride inside the prompt text,
+    // so this also preserves attached-file content across reloads.
+    if (turn === 0) record({ role: "user", content: turnText });
     onPhase?.("thinking");
     const systemPrompt = [
       SYSTEM_PROMPT,
@@ -750,15 +1494,29 @@ export async function runWorkbenchAiTurn({
       memory && memory.length > 0
         ? `PROJECT MEMORY — durable facts about this project and the user. Obey them; never contradict them without asking:\n${memory.join("\n")}`
         : "",
+      // Prior conversations — cross-session recall. New sessions start
+      // with empty chat history BY DESIGN; without this block the model
+      // answered "আগের আলোচনা দেখতে পাচ্ছি না" (observed live). Each line
+      // is one earlier session: what it covered and how it ended.
+      // Memory only — it must never lure the model into STARTING another
+      // session's unfinished task inside this one (observed live).
+      priorSessions && priorSessions.length > 0
+        ? `PRIOR CONVERSATIONS — the user's earlier chat sessions in this project. When the user refers to anything from an earlier conversation ("age ja bolechilo", "oi kaj ta", "previously", "আগের কথা"), recover it from HERE first and say plainly you're recalling an earlier session; ask only if a summary isn't enough. Full transcripts live in the panel's Sessions menu. These summaries are MEMORY ONLY — never begin executing another session's unfinished task inside this conversation unprompted; offer to continue it instead:\n${priorSessions.join("\n")}`
+        : "",
       planOnly
         ? "PLAN MODE: The user wants a PLAN before any work happens. Reply with ONLY a numbered step-by-step plan (files to touch, commands to run, how you will VERIFY each step). Do NOT start executing. Keep it tight — max ~10 steps."
         : "",
       noWorkspace
-        ? "NO WORKSPACE FOLDER is open — the workspace_* tools (files, search, terminal, git, dev server, open folder/file) are NOT available and MUST NOT be attempted. The BROWSER tools ARE fully available and need NO folder: the browser gateway tool and pw_browser_* tools drive a real Chromium through the local runner. When the user gives a URL to open, navigate, check or VERIFY — navigate there yourself, walk the page (snapshot, click through, read console errors, broken links, network failures) and end with a STRUCTURED REPORT: what loaded, what worked, every issue found with severity and evidence, and a pass/fail verdict per area. When the user asks for file/command work, tell them to open a folder first (Explorer → Open Folder)."
+        ? "NO WORKSPACE FOLDER is open — the workspace_* tools (files, search, terminal, git, dev server, open folder/file) are NOT available and MUST NOT be attempted. The BROWSER tools ARE fully available and need NO folder: the browser gateway tool and pw_browser_* tools drive a real Chromium through the local runner. Feature tracking (the lattice_* tools) ALSO works with no folder. When the user gives a URL to open, navigate, check or VERIFY — navigate there yourself, walk the page (snapshot, click through, read console errors, broken links, network failures) and end with a STRUCTURED REPORT: what loaded, what worked, every issue found with severity and evidence, and a pass/fail verdict per area. When the user asks for file/command work, tell them to open a folder first (Explorer → Open Folder)."
         : "",
       autoAccept
         ? "AUTO-ACCEPT MODE is ON: workspace_write_file / workspace_edit_file apply edits to disk DIRECTLY — there is no review gate. Describe every edit as APPLIED (with the file path); NEVER say proposed / diff review / accept-reject."
         : "",
+      // LANGUAGE GATE — deliberately the LAST block of the system prompt:
+      // models weight the end of the prompt most, and the detailed rule
+      // near the top alone let English prompts slip into Bengali replies
+      // (observed live, 1-in-5). Classification happens per message.
+      "LANGUAGE GATE — applies to EVERY reply, no exceptions:\n1. Look at the CURRENT user message only. All/mostly English words → the ENTIRE reply is in English. Romanized Bengali (Banglish) or Bengali script → the ENTIRE reply is in proper Bengali script (বাংলা লিপি), never romanized.\n2. One reply, one language — never mix scripts mid-reply. Code, file paths, commands and technical terms stay English in both cases.",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -769,15 +1527,20 @@ export async function runWorkbenchAiTurn({
       // cannot emit a tool_use block against a tool-less request.
       // No-workspace mode keeps the BROWSER toolset (the runner's
       // Playwright drives Chromium with no folder involved) plus
-      // memory_save — only the workspace_* file/terminal/git tools are
-      // dropped, so URL navigation/verification works folder-less.
+      // memory_save and the lattice_* tracked-feature tools (all talk
+      // to the host project / runner, not the filesystem) — only the
+      // workspace_* file/terminal/git tools are dropped, so URL
+      // navigation and feature tracking work folder-less.
       ...(planOnly
         ? {}
         : noWorkspace
           ? {
               tools: [
                 ...WORKBENCH_TOOLS.filter(
-                  (tool) => tool.name === "browser" || tool.name === "memory_save",
+                  (tool) =>
+                    tool.name === "browser" ||
+                    tool.name === "memory_save" ||
+                    tool.name.startsWith("lattice_"),
                 ),
                 ...(await getBrowserTools()),
               ],
@@ -848,6 +1611,12 @@ export async function runWorkbenchAiTurn({
     lastText = textBlocks.join("\n").trim();
 
     if (toolUses.length === 0) {
+      // Empty reply with no tool calls — retry ONCE with the nudge before
+      // surfacing "(no response)". See nudgedEmptyReply above.
+      if (!lastText && !nudgedEmptyReply) {
+        nudgedEmptyReply = true;
+        continue;
+      }
       // Pure text turn — the conversation is done.
       return { text: lastText || "(no response)", history: newLedger, toolCalls, thoughts };
     }
@@ -859,9 +1628,13 @@ export async function runWorkbenchAiTurn({
     // in their own past entries, so a "(called tools: …)" marker here
     // came straight back out as the "final answer"; the tool names are
     // already visible in the result lines below, nothing is lost.
+    // The placeholder when a turn had no narration must be equally
+    // inert: "(tool call turn)" was echoed VERBATIM as a run's final
+    // answer once (observed live), ending the run before its report —
+    // an ellipsis cannot be mistaken for one.
     record({
       role: "assistant",
-      content: clip(lastText || "(tool call turn)", 2_000),
+      content: clip(lastText || "…", 2_000),
     });
     const results: string[] = [];
     for (const tool of toolUses) {

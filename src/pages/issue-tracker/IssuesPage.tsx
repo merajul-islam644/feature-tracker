@@ -39,7 +39,6 @@ export function IssuesPage() {
     setSelectedIssueId,
     updateIssueStatus,
     approveIssue,
-    applyChatAction,
   } = tracker;
 
   // Developer-scoped view (`?developer=<sub>`): ticking a member on
@@ -291,14 +290,6 @@ export function IssuesPage() {
         issue={selectedIssue}
         onClose={() => setSelectedIssueId(null)}
         onChangeStatus={updateIssueStatus}
-        onVerifyAgain={(id) =>
-          void applyChatAction({
-            id: `verify-again-${id}`,
-            label: "Verify Again",
-            kind: "verify_again",
-            payload: { issueId: id },
-          })
-        }
       />
       </>
       ) : (

@@ -21,6 +21,11 @@ import {
   useSendChatAttachment,
   useSendDirectMessage,
 } from "@/lib/blocks/hooks";
+import {
+  useChatSignalInbox,
+  useTypingSignal,
+  type ChatSignalConnection,
+} from "@/lib/blocks/chatSignals";
 import { useToast } from "@/hooks/useToast";
 import type { DirectMessage } from "@/lib/blocks/data";
 import { ChatMemberList } from "@/components/team-chat/ChatMemberList";
@@ -48,10 +53,18 @@ export function ChatPage() {
   const send = useSendDirectMessage();
   const sendAttachment = useSendChatAttachment();
   const markRead = useMarkDirectMessagesRead();
+  // Notifier-signal layer: mounts the ~2s unread-signal poll that turns
+  // "message" pushes into instant query invalidations and "typing" pushes
+  // into the live `typingFrom` map. Self-expires; safe when the notifier
+  // service is down (chat keeps working on the 5s Data poll).
+  const signals = useChatSignalInbox();
+  const typingSignal = useTypingSignal();
   const messages = messagesQuery.data ?? [];
   const toast = useToast();
   const tAttachError = (message: string) =>
     t("chat.attachError", "Couldn't send attachment: {message}", { message });
+  const tSendError = (message: string) =>
+    t("chat.sendError", "Couldn't send the message: {message}", { message });
 
   // Group by conversation counterpart. `counterpart` flips the row to the
   // "other side" of the exchange — senderId when I received it,
@@ -117,6 +130,16 @@ export function ChatPage() {
           <span className="flex items-center gap-2">
             <MessageSquare className="h-5 w-5" aria-hidden="true" />
             {t("chat.title", "Message")}
+            {/* Signal-channel health badge — makes the notifier layer
+                observable instead of silently degrading. Live = the
+                ~2s instant-delivery path is answering; Polling = it
+                errored and the 5s Data poll is carrying delivery
+                alone (messages never stop flowing either way — the
+                badge reports the ACCELERATOR, not the inbox). */}
+            <ChatSignalBadge
+              connection={signals.connection}
+              lastSignalAt={signals.lastSignalAt}
+            />
           </span>
         }
         subtitle={t(
@@ -146,6 +169,7 @@ export function ChatPage() {
               members={members}
               lastByMember={lastByMember}
               unreadByMember={unreadByMember}
+              typingIds={signals.typingFrom}
               selectedId={selectedId}
               onSelect={setSelectedId}
               loading={joinedQuery.isLoading}
@@ -166,24 +190,43 @@ export function ChatPage() {
                 messages={selectedMessages}
                 me={me}
                 sending={send.isPending || sendAttachment.isPending}
-                onSend={(content) => {
-                  if (selectedMember) {
-                    send.mutate({
+                peerTyping={signals.typingFrom.has(selectedMember.id)}
+                onTyping={() => typingSignal.notifyTyping(selectedMember.id)}
+                onSend={async (content) => {
+                  if (!selectedMember) return;
+                  try {
+                    await send.mutateAsync({
                       recipientId: selectedMember.id,
                       content,
                     });
+                  } catch (err) {
+                    // Surface WHY the send failed before the rejection
+                    // reaches ChatThread — the composer keeps the draft
+                    // (it only clears after a successful settle), so the
+                    // user retypes nothing and can just hit send again.
+                    const message =
+                      err instanceof Error ? err.message : String(err);
+                    toast.error(tSendError(message));
+                    throw err;
                   }
                 }}
-                onSendAttachment={(content, file) => {
+                onSendAttachment={async (content, file) => {
                   if (!selectedMember) return;
-                  sendAttachment.mutate(
-                    { recipientId: selectedMember.id, content, file },
-                    {
-                      onError: (err) => {
-                        toast.error(tAttachError(err.message));
-                      },
-                    },
-                  );
+                  try {
+                    await sendAttachment.mutateAsync({
+                      recipientId: selectedMember.id,
+                      content,
+                      file,
+                    });
+                  } catch (err) {
+                    // Same contract as the text path: toast the reason,
+                    // then reject so ChatThread keeps the staged file +
+                    // text instead of silently dropping them.
+                    const message =
+                      err instanceof Error ? err.message : String(err);
+                    toast.error(tAttachError(message));
+                    throw err;
+                  }
                 }}
                 onBack={() => setSelectedId(null)}
               />
@@ -212,5 +255,81 @@ export function ChatPage() {
         </div>
       </Card>
     </div>
+  );
+}
+
+// Health pill for the realtime signal channel, rendered beside the page
+// title. Three states, color-coded:
+//   • Live (green)  — the NotificationHub socket is up; delivery is
+//                     push-based (~ms) and typing indicators work.
+//   • Polling (amber) — the socket is down / no token yet; messages fall
+//                     back to the 5s Data poll (which NEVER stops — this
+//                     badge tracks the accelerator, not the inbox itself).
+//   • … (gray)      — connection attempt in flight.
+// The native tooltip carries the debug detail: for Live it shows the
+// wall-clock time of the last consumed signal, so "channel up but
+// silent" is distinguishable from "signals actually flowing" — the
+// concrete way to verify the layer works: send a message from another
+// user and watch the tooltip's timestamp tick.
+function ChatSignalBadge({
+  connection,
+  lastSignalAt,
+}: {
+  connection: ChatSignalConnection;
+  lastSignalAt: number | null;
+}) {
+  const t = useT();
+  const lastSignalLabel = lastSignalAt
+    ? new Date(lastSignalAt).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      })
+    : null;
+  const title =
+    connection === "live"
+      ? lastSignalLabel
+        ? t(
+            "chat.signalLiveWithSignal",
+            "Instant delivery active · last signal {time}",
+            { time: lastSignalLabel },
+          )
+        : t(
+            "chat.signalLiveIdle",
+            "Instant delivery active · no signals yet — send a message or type from another user to see one",
+          )
+      : connection === "fallback"
+        ? t(
+            "chat.signalFallback",
+            "Notifier channel unavailable — messages still arrive via the 5-second poll",
+          )
+        : t("chat.signalConnecting", "Checking the notifier channel…");
+  return (
+    <span
+      title={title}
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1",
+        connection === "live" &&
+          "bg-emerald-500/10 text-emerald-600 ring-emerald-500/30 dark:text-emerald-400",
+        connection === "fallback" &&
+          "bg-amber-500/10 text-amber-600 ring-amber-500/30 dark:text-amber-400",
+        connection === "connecting" &&
+          "bg-muted text-muted-foreground ring-border",
+      )}
+    >
+      <span
+        className={cn(
+          "h-1.5 w-1.5 rounded-full",
+          connection === "live" && "bg-emerald-500",
+          connection === "fallback" && "bg-amber-500",
+          connection === "connecting" && "animate-pulse bg-muted-foreground/60",
+        )}
+      />
+      {connection === "live"
+        ? t("chat.signalLiveLabel", "Live")
+        : connection === "fallback"
+          ? t("chat.signalFallbackLabel", "Polling")
+          : t("chat.signalConnectingLabel", "…")}
+    </span>
   );
 }

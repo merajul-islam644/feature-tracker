@@ -77,6 +77,43 @@ export function newSessionId(): string {
   return `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// ── Open-tab strip state ─────────────────────────────────────────────
+// WHICH sessions the user keeps open as tabs (and which is active) is
+// panel UI state — persisted per project so a refresh no longer
+// collapses the strip to a single tab (live-observed: several open
+// tabs, one refresh, only the newest survived). Session records
+// themselves live in the main store above; ids that no longer resolve
+// are dropped at restore time.
+
+export type OpenTabsState = { ids: string[]; activeId: string | null };
+
+const TABS_KEY_PREFIX = "wb-ai-open-tabs.v1:";
+
+export function loadOpenTabs(projectId: string): OpenTabsState {
+  try {
+    const raw = localStorage.getItem(TABS_KEY_PREFIX + projectId);
+    if (!raw) return { ids: [], activeId: null };
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return { ids: [], activeId: null };
+    const ids = Array.isArray((parsed as OpenTabsState).ids)
+      ? (parsed as OpenTabsState).ids.filter((id) => typeof id === "string").slice(0, 20)
+      : [];
+    const activeId =
+      typeof (parsed as OpenTabsState).activeId === "string" ? (parsed as OpenTabsState).activeId : null;
+    return { ids, activeId };
+  } catch {
+    return { ids: [], activeId: null };
+  }
+}
+
+export function saveOpenTabs(projectId: string, state: OpenTabsState): void {
+  try {
+    localStorage.setItem(TABS_KEY_PREFIX + projectId, JSON.stringify({ ids: state.ids.slice(0, 20), activeId: state.activeId }));
+  } catch {
+    // quota / private mode — tab strip stays in-memory for this session
+  }
+}
+
 export function titleFromPrompt(prompt: string): string {
   const trimmed = prompt.trim().replace(/\s+/g, " ");
   return trimmed.length > 42 ? `${trimmed.slice(0, 42)}…` : trimmed || "New chat";

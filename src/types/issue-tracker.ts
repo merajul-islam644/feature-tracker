@@ -59,8 +59,6 @@ export type VerificationRunStatus =
 // /verify/runs returns so the History page can mix them with a kind badge.
 export type RunKind = "verification" | "playwright";
 
-export type ChatRole = "user" | "assistant" | "system";
-
 // ────────────────────────────────────────────────────────────────────────────
 //  Verification scope — each item is an opt-in check the AI Agent will run
 // ────────────────────────────────────────────────────────────────────────────
@@ -274,136 +272,6 @@ export interface RunActivityLine {
   tone: RunActivityTone;
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-//  Chat — AI Assistant message thread
-// ────────────────────────────────────────────────────────────────────────────
-
-export interface ChatMessage {
-  id: string;
-  role: ChatRole;
-  content: string;
-  timestamp: string;
-  // Optional inline action buttons inside assistant responses (section 7.2)
-  actions?: ChatAction[];
-  // When the assistant emits a tool_use proposal, the full proposal is
-  // stashed here so the renderer can show what was requested alongside
-  // the human-readable summary. Mirrors Anthropic's `tool_use` content
-  // block shape so callers don't have to keep a parallel structure.
-  toolUse?: ToolUseBlock[];
-  // In-chat widget attached to an assistant message. "verify-target"
-  // renders the target picker (dropdown of configured URLs + a free-text
-  // URL box) — used when the user asks to verify without naming a URL.
-  // Local-only: never persisted, so a reloaded session shows the message
-  // text without the widget.
-  picker?: "verify-target";
-}
-
-export interface ChatAction {
-  id: string;
-  label: string;
-  // Logical action that the page interprets (e.g. "start_verification",
-  // "filter_issues", "verify_again").
-  kind:
-    | "start_verification"
-    | "view_critical_issues"
-    | "verify_again"
-    | "filter_severity"
-    | "dismiss"
-    | "request_tool_permission"
-    | "deny_tool_permission";
-  payload?: Record<string, unknown>;
-}
-
-// Live agent phase for the chat status line — the "Thinking… / Writing
-// src/App.tsx…" indicator under the header. Null when the agent is idle.
-export interface ChatActivity {
-  phase: "thinking" | "executing";
-  /** Human sentence for "executing" (e.g. "Running npm install…"). */
-  detail?: string;
-}
-
-// Mirror of Anthropic's `tool_use` content block. We don't pull the SDK
-// into the frontend just for this; the shape is small enough to declare
-// here. The renderer and the permission dispatcher both consume it.
-export interface ToolUseBlock {
-  id: string;
-  name: string;
-  // Tool parameters exactly as the model returned them. Schema-validated
-  // by `chatTools.ts` at dispatch time, not here — keep this loose so a
-  // newer model version that adds a field doesn't break the wire.
-  input: Record<string, unknown>;
-}
-
-// The complete list of tool names the assistant may invoke. Keeping this
-// as a union (instead of `string`) means a typo at the dispatch site
-// fails the build instead of silently no-oping.
-export type ChatToolName =
-  | "toggle_verification_check"
-  | "set_target_enabled"
-  | "set_filters"
-  | "start_verification"
-  | "update_issue_status"
-  | "open_target_in_browser"
-  | "add_verification_target"
-  | "update_verification_target"
-  | "delete_verification_target"
-  | "create_secret"
-  | "update_secret"
-  | "delete_secret"
-  | "bind_secret"
-  | "create_project"
-  | "update_project"
-  | "delete_project"
-  | "add_project_environment"
-  | "list_project_contents"
-  | "create_feature"
-  | "update_feature"
-  | "delete_feature"
-  | "create_flow"
-  | "update_flow"
-  | "delete_flow"
-  | "verify_live_url"
-  // ── Workspace (/panel) tools — VS Code-style file, terminal, search
-  // and git actions over the folder the user picked in the workspace.
-  | "workspace_list_files"
-  | "workspace_read_file"
-  | "workspace_write_file"
-  | "workspace_edit_file"
-  | "workspace_create_folder"
-  | "workspace_delete_path"
-  | "workspace_rename_path"
-  | "workspace_search"
-  | "workspace_exec_command"
-  | "workspace_npm_scripts"
-  | "workspace_open_file"
-  | "workspace_open_folder"
-  | "workspace_git_status"
-  | "workspace_git_branches"
-  | "workspace_git_diff"
-  | "workspace_git_stage"
-  | "workspace_git_unstage"
-  | "workspace_git_discard"
-  | "workspace_git_commit"
-  | "workspace_git_push"
-  | "workspace_git_pull"
-  | "workspace_git_checkout";
-
-// Anthropic `tools` array shape — declared here once so both the
-// client payload and the proxy can speak the same vocabulary.
-export interface AnthropicTool {
-  // Static chat tools are union-typed (a typo fails the build). Browser
-  // tools from the official Playwright MCP catalog arrive at RUNTIME from
-  // the backend bridge, so the name also accepts arbitrary strings —
-  // `(string & {})` keeps the union's autocomplete while staying open.
-  name: ChatToolName | (string & {});
-  description: string;
-  input_schema: {
-    type: "object";
-    properties: Record<string, unknown>;
-    required?: string[];
-  };
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 //  RunEvent — wire contract for the SSE stream the verification backend
 //  pushes while a run is in flight. See prompt/Issue-Tracker-MCP-Design.md
@@ -501,21 +369,6 @@ export interface RunSummary {
   completedAt?: string;
   eventCount: number;
   scriptName?: string;
-}
-
-// ────────────────────────────────────────────────────────────────────────────
-//  Chat session summary — derived from the persisted ChatMessage store. One
-//  row per `sessionId` with at least one saved message.
-// ────────────────────────────────────────────────────────────────────────────
-
-export interface ChatSessionSummary {
-  sessionId: string;
-  // First user message in the session, truncated for display. Falls back to
-  // the first assistant turn if the session somehow has no user input.
-  title: string;
-  // ISO timestamp of the most recent message in the session.
-  lastActivity: string;
-  messageCount: number;
 }
 
 // ────────────────────────────────────────────────────────────────────────────

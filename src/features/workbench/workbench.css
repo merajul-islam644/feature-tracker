@@ -54,11 +54,14 @@
   min-width: 0;
   overflow: hidden;
 }
-.wb-panel { grid-area: 2 / 3 / 3 / 5; }
+.wb-panel { grid-area: 2 / 3 / 3 / 4; }
 /* Right sidebar spans the full frame height (VS Code's secondary side
-   bar); the maximized bottom panel hides it along with the editor. */
-.wb-right-zone { grid-area: 1 / 4 / 2 / 5; }
-.wb-frame.panel-max .wb-right-zone { display: none; }
+   bar) — both rows, so the bottom panel slides between it and the
+   editor column instead of running underneath it. It STAYS visible
+   when the bottom panel is maximized (the panel then fills the center
+   column up to the AI zone's edge) — hiding it made the chat vanish
+   on every maximize. */
+.wb-right-zone { grid-area: 1 / 4 / 3 / 5; }
 /* ---------- right zone (AI chat beside the editor) ---------- */
 
 .wb-right-zone {
@@ -802,7 +805,9 @@ body.wb-resizing .wb-sidebar { transition: none; }
 }
 .wb-diff-host { flex: 1; min-height: 0; }
 .wb-watermark {
-  align-items: flex-start;
+  /* Centered both axes — the user asked for the title + shortcut rows
+     to sit in the middle of the empty editor (was left-aligned). */
+  align-items: center;
   color: hsl(var(--muted-foreground));
   display: flex;
   flex: 1;
@@ -810,6 +815,7 @@ body.wb-resizing .wb-sidebar { transition: none; }
   justify-content: center;
   opacity: 0.85;
   padding: 48px 56px;
+  text-align: center;
 }
 .wb-watermark-title {
   color: hsl(var(--foreground));
@@ -850,7 +856,24 @@ body.wb-resizing .wb-sidebar { transition: none; }
   height: 240px;
   min-height: 0;
   overflow: hidden;
+  position: relative;
 }
+/* Top-edge sash — the vertical twin of .wb-right-sash: drag to resize
+   the panel's height, hover/active tints in the primary. The panel
+   clips its own overflow, so the sash rides just INSIDE the top edge
+   (negative offsets would be cut off). */
+.wb-panel-sash {
+  cursor: row-resize;
+  height: 7px;
+  left: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+  touch-action: none;
+  z-index: 6;
+}
+.wb-panel-sash:hover,
+.wb-panel-sash:active { background: hsl(var(--primary) / 0.35); }
 .wb-panel-head {
   align-items: center;
   border-bottom: 1px solid hsl(var(--border));

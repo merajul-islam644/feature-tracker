@@ -1,0 +1,51 @@
+{
+  "collectionName": "blx_ChatSignals",
+  "fields": [
+    {
+      "name": "senderId",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "IAM sub of the user the signal originates from (the typist, or the message sender). Required on every update so a PATCH can't drop the attribution.",
+      "requiredOn": "Both",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "recipientId",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "IAM sub of the receiving user — the inbox filter key (`recipientId: me`) for the ~2s signal poll. Required on every update.",
+      "requiredOn": "Both",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "kind",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "'message' | 'typing'. 'message' rows wake the recipient's directMessages query (instant delivery instead of the next 5s poll tick); 'typing' rows drive the self-expiring typing indicator. Set on insert, never changes.",
+      "requiredOn": "Both",
+      "fields": [],
+      "validationRule": null
+    },
+    {
+      "name": "messageId",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "ItemId of the DirectMessage row a 'message' signal refers to — lets the receiver verify/debug without re-reading the payload. Empty string for 'typing' signals (no row exists).",
+      "requiredOn": "None",
+      "fields": [],
+      "validationRule": null
+    }
+  ],
+  "schemaName": "ChatSignal",
+  "schemaType": 1
+}

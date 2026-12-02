@@ -55,8 +55,36 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useProject, useProjectFeatures, useUserAiConfig } from "@/lib/blocks/hooks";
+import { useQueryClient } from "@tanstack/react-query";
+import type { Feature, Flow, TestCase } from "@/lib/blocks/data";
+import {
+  fetchEnvironments,
+  fetchSecrets,
+  fetchTestCases,
+  fetchUserPreference,
+  fetchVerificationChecks,
+  fetchVerificationTargets,
+  queryKeys,
+  useAddTestCase,
+  useAiSessionsQuery,
+  useCreateFeature,
+  useCreateFlow,
+  useDeleteAiSession,
+  useDeleteFeature,
+  useDeleteFlow,
+  useDeleteTestCase,
+  useProject,
+  useProjectFeatures,
+  useProjectFlows,
+  useSaveAiSession,
+  useUpdateFeature,
+  useUpdateFlow,
+  useUpdateTestCase,
+  useUserAiConfig,
+} from "@/lib/blocks/hooks";
 import { useActiveEnv } from "@/contexts/ActiveEnvContext";
+import { useAuth } from "@/hooks/useAuth";
+import { readBindings } from "@/lib/issueTrackerBindings";
 import { localFolder } from "../../../lib/workspace/localFolder";
 import { getSelectionText } from "../lib/editorActions";
 import { runWorkbenchAiTurn, type WorkbenchAiContext, type WorkbenchAiTurnResult } from "../lib/workbenchAi";
@@ -71,8 +99,11 @@ import {
 import type { AiProposal } from "../state/workbenchStore";
 import {
   deleteSession,
+  loadOpenTabs,
   loadSessions,
   newSessionId,
+  saveOpenTabs,
+  saveSessions,
   titleFromPrompt,
   upsertSession,
   type AiHistoryEntry,
@@ -97,6 +128,24 @@ const SKILLS: { label: string; prompt: string }[] = [
   { label: "Find TODOs", prompt: "Find all TODO/FIXME comments in the workspace and list them." },
   { label: "Write a README intro", prompt: "Propose a short README intro paragraph for this project." },
 ];
+
+// Titles the Test Cases sheet seeds as skeleton rows ("Test case 1..10"
+// on first open, "New test case" on manual insert). The Blocks API
+// rejects an empty `title` on insert, so these stand-ins exist only to
+// satisfy the schema — an AI-written case must FILL them (edit in
+// place) before any new row is inserted, or the sheet ends up with a
+// junk band of empty numbered rows above the real cases. Same pattern
+// the spreadsheet's own placeholder rendering treats as "no title yet".
+const SKELETON_TITLE_PATTERN = /^(Test case \d+|New test case)$/;
+const isSkeletonRow = (row: { title: string }): boolean =>
+  SKELETON_TITLE_PATTERN.test(row.title.trim());
+/** The flow's skeleton rows ("Test case 1..10" / "New test case") in
+ *  sheet order — the rows an AI-written case must FILL first. */
+const skeletonRowsOf = function <T extends { title: string; order?: string }>(cases: T[]): T[] {
+  return cases
+    .filter((row) => isSkeletonRow(row))
+    .sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0));
+};
 
 function copyText(text: string): void {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
@@ -369,6 +418,16 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  clobber the persisted values before the restore effect reads them
    *  (that race reset the approval mode to Manual on every reload). */
   const restoredRef = useRef(false);
+  /** STATE mirror of restoredRef — persist effects guard on this so they
+   *  never fire with the component's INITIAL state on the mount commit:
+   *  restoredRef flips true inside the restore effect in the SAME commit,
+   *  so a guard on the ref let the tab-persist effect run with
+   *  openTabs=[] and a fresh sessionId — writing an empty strip over the
+   *  saved one and collapsing every open tab to one (observed live via
+   *  an instrumented localStorage.setItem stack). A state flip lands in
+   *  the NEXT commit, after the restore's setStates, so the persist
+   *  effects always see the restored values. */
+  const [sessionsRestored, setSessionsRestored] = useState(false);
   /** The approval mode loaded from storage on restore. Saves are skipped
    *  while the state still equals it — a stale re-run of the save effect
    *  (StrictMode remount, project switch) must never write the
@@ -410,6 +469,153 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   const activeEnv = useActiveEnv();
   const projectQuery = useProject(projectId);
   const featuresQuery = useProjectFeatures(projectId, activeEnv?.envSlug);
+  // Tracked-feature management — the SAME mutations the Features page
+  // uses, so tester guards, cache invalidation and inbox notifications
+  // apply to AI-driven creates/renames/deletes identically.
+  const createFeatureMutation = useCreateFeature();
+  const updateFeatureMutation = useUpdateFeature();
+  const deleteFeatureMutation = useDeleteFeature();
+  // Flows — project-wide read for name resolution, plus the same three
+  // mutations the Features page uses (tester guards, cascades and cache
+  // invalidation all inherited).
+  const flowsQuery = useProjectFlows(projectId, activeEnv?.envSlug);
+  const createFlowMutation = useCreateFlow();
+  const updateFlowMutation = useUpdateFlow();
+  const deleteFlowMutation = useDeleteFlow();
+  // Test cases — the spreadsheet's own mutations (no tester guard: testers
+  // author cases by design). Reads go through fetchTestCases (fresh
+  // gateway fetch) so mid-run writes are visible to the next tool call.
+  const addTestCaseMutation = useAddTestCase();
+  const updateTestCaseMutation = useUpdateTestCase();
+  const deleteTestCaseMutation = useDeleteTestCase();
+  const queryClient = useQueryClient();
+  const { currentUser } = useAuth();
+  const userId = currentUser?.id ?? "";
+  // ── Cloud session mirror (Blocks Data `AiSession`) ──
+  // localStorage stays the working store (instant, offline-safe); the
+  // cloud copy makes a conversation survive browser moves AND the
+  // reload-mid-run case where the restored session's history was stale.
+  // Cloud reads MERGE into the mirror (newer updatedAt wins per session,
+  // the OPEN session is never clobbered from the cloud while busy);
+  // cloud writes are debounced mirrors of every persisted change.
+  const saveAiSessionMutation = useSaveAiSession();
+  const deleteAiSessionMutation = useDeleteAiSession();
+  const deleteAiSessionRef = useRef(deleteAiSessionMutation);
+  deleteAiSessionRef.current = deleteAiSessionMutation;
+  const cloudSessionsQuery = useAiSessionsQuery(userId, projectId, restoredRef.current);
+  const cloudSaveTimerRef = useRef<number | null>(null);
+  const saveAiSessionRef = useRef(saveAiSessionMutation);
+  saveAiSessionRef.current = saveAiSessionMutation;
+  /** Await the feature-list refetch the mutations' invalidation kicked
+   *  off. mutateAsync resolves when the CACHE is invalidated, but the
+   *  refetch lands later — observed live, the AI's very next tool call
+   *  read the STALE list (old names), concluded a rename that HAD
+   *  applied "didn't happen", and burned 4 turns probing. Awaiting the
+   *  refetch makes findFeature see reality on the next call. */
+  const refreshFeatureList = async (): Promise<void> => {
+    await queryClient.refetchQueries({ queryKey: ["features", userId, projectId] });
+  };
+  /** Exact case-insensitive name → feature row. Returns an error string
+   *  when the name matches nothing (with the available names listed) or
+   *  is ambiguous — the AI tool relays it verbatim for self-correction.
+   *  The model only ever sees feature NAMES, so the panel — not the
+   *  model — resolves the real record id here. */
+  const findFeature = (name: string): { feature: Feature } | { error: string } => {
+    // LIVE cache read — NOT the render-captured featuresQuery.data. The
+    // deps close over THIS render's query results for the whole send, so
+    // a list captured before the run can't see records the same run
+    // created (observed live: feature created, then a flow under it in
+    // the SAME run mislabeled the fresh feature "not in scope").
+    // getQueryData sees whatever refreshFeatureList has already fetched.
+    const list =
+      queryClient.getQueryData<Feature[]>(
+        queryKeys.features(userId, projectId, activeEnv?.envSlug),
+      ) ?? [];
+    const matches = list.filter(
+      (feature) => feature.name.trim().toLowerCase() === name.trim().toLowerCase(),
+    );
+    if (matches.length === 0) {
+      const names = list.slice(0, 15).map((feature) => `"${feature.name}"`).join(", ");
+      return {
+        error: `No tracked feature named "${name}" in this project scope. Tracked features: ${names || "(none)"}.`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        error: `Multiple tracked features named "${name}" exist — rename one via the Features page first, then retry.`,
+      };
+    }
+    return { feature: matches[0] };
+  };
+  /** featureName + flowName → resolved pair. Feature resolution first
+   *  (its error names the tracked features), then the flow within that
+   *  feature's scope — an unknown flow error lists the feature's actual
+   *  flows so the AI can self-correct on the next turn. */
+  const findFlow = (
+    featureName: string,
+    flowName: string,
+  ): { feature: Feature; flow: Flow } | { error: string } => {
+    const featureResolved = findFeature(featureName);
+    if ("error" in featureResolved) return featureResolved;
+    // Same live-cache rule as findFeature — useProjectFlows' key is the
+    // features key with "flows" appended (see hooks.ts).
+    const featureFlows = (
+      queryClient.getQueryData<Flow[]>([
+        ...queryKeys.features(userId, projectId, activeEnv?.envSlug),
+        "flows",
+      ]) ?? []
+    ).filter((flow) => flow.featureId === featureResolved.feature.id);
+    const flowMatches = featureFlows.filter(
+      (flow) => flow.name.trim().toLowerCase() === flowName.trim().toLowerCase(),
+    );
+    if (flowMatches.length === 0) {
+      const names = featureFlows
+        .slice(0, 12)
+        .map((flow) => `"${flow.name}"`)
+        .join(", ");
+      return {
+        error: `Feature "${featureResolved.feature.name}" has no flow named "${flowName}". Its flows: ${names || "(none)"}.`,
+      };
+    }
+    if (flowMatches.length > 1) {
+      return {
+        error: `Multiple flows named "${flowName}" exist under "${featureResolved.feature.name}" — rename one via the Features page first, then retry.`,
+      };
+    }
+    return { feature: featureResolved.feature, flow: flowMatches[0] };
+  };
+  /** Per-feature flow list refetch — the flow mutations invalidate the
+   *  ["flows", userId, featureId] cache, but the refetch lands later;
+   *  awaiting it keeps the Features page's flow rows (and any follow-up
+   *  AI call) honest, same rationale as refreshFeatureList. */
+  const refreshFeatureFlows = async (featureId: string): Promise<void> => {
+    await queryClient.refetchQueries({ queryKey: queryKeys.flows(userId, featureId) });
+  };
+  /** Resolve a test case by title inside an already-resolved flow —
+   *  FRESH gateway fetch (not cache), so a case written earlier in the
+   *  same AI run is visible to the next tool call. */
+  const findCaseInFlow = async (
+    flowId: string,
+    flowTitle: string,
+    caseTitle: string,
+  ): Promise<{ row: TestCase } | { error: string }> => {
+    const cases = await fetchTestCases(flowId);
+    const matches = cases.filter(
+      (c) => c.title.trim().toLowerCase() === caseTitle.trim().toLowerCase(),
+    );
+    if (matches.length === 0) {
+      const names = cases.slice(0, 12).map((c) => `"${c.title}"`).join(", ");
+      return {
+        error: `Flow "${flowTitle}" has no test case named "${caseTitle}". Its cases: ${names || "(none)"}.`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        error: `Multiple test cases named "${caseTitle}" exist under "${flowTitle}" — rename one via the Test Cases sheet first, then retry.`,
+      };
+    }
+    return { row: matches[0] };
+  };
   const featureNames = useMemo(
     () =>
       (featuresQuery.data ?? [])
@@ -425,6 +631,26 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         features: featureNames,
       }
     : undefined;
+  /** Cross-session recall — one digest line per OTHER session, newest
+   *  first, injected into every run's system prompt as PRIOR
+   *  CONVERSATIONS. A fresh chat therefore knows what earlier
+   *  conversations covered without any of their raw history. */
+  const priorSessionDigest = useMemo(
+    () =>
+      sessions
+        .filter((session) => session.id !== sessionId)
+        .filter((session) => session.entries.some((entry) => entry.role === "user"))
+        .slice(0, 12)
+        .map((session) => {
+          const lastAssistant = [...session.entries]
+            .reverse()
+            .find((entry) => entry.role === "assistant");
+          const outcome = (lastAssistant?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
+          const when = new Date(session.updatedAt || session.createdAt).toLocaleDateString();
+          return `• [${when}] "${session.title}"${outcome ? ` → শেষ অবস্থা: ${outcome}` : ""}`;
+        }),
+    [sessions, sessionId],
+  );
   /** Editor-aware context toggle (menu). On by default — Claude-like. */
   const [includeFileContext, setIncludeFileContext] = useState(true);
 
@@ -448,6 +674,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   useEffect(() => {
     if (!projectId) return;
     restoredRef.current = true;
+    setSessionsRestored(true);
     const saved = loadSessions(projectId);
     setSessions(saved);
     // Memory, skills and plan state are per-project too — a stale
@@ -464,13 +691,27 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     setApprovalMode(loadedApproval);
     if (saved.length > 0) {
       const last = saved[0];
-      setSessionId(last.id);
-      // Strip legacy welcome husks — sessions saved by older builds carry
-      // one as their first entry and it must never render as a bubble.
-      setEntries(stripLegacyHusk(sealEntries(last.entries)));
-      setHistory(last.history);
-      setCreatedAt(last.createdAt || Date.now());
-      setOpenTabs([{ id: last.id, title: last.title }]);
+      // Restore the FULL open-tab strip — refresh used to collapse it to
+      // a single tab (live-observed). Saved tab ids resolve against the
+      // stored sessions (deleted ones drop out); the saved ACTIVE id
+      // wins over "newest" when it still exists.
+      const byId = new Map(saved.map((session) => [session.id, session]));
+      const tabState = loadOpenTabs(projectId);
+      const restoredTabs = tabState.ids
+        .map((id) => byId.get(id))
+        .filter((session): session is AiSession => Boolean(session))
+        .map((session) => ({ id: session.id, title: session.title }));
+      if (!restoredTabs.some((tab) => tab.id === last.id)) {
+        restoredTabs.unshift({ id: last.id, title: last.title });
+      }
+      const activeId =
+        tabState.activeId && byId.has(tabState.activeId) ? tabState.activeId : last.id;
+      const activeSession = byId.get(activeId) ?? last;
+      setSessionId(activeSession.id);
+      setEntries(stripLegacyHusk(sealEntries(activeSession.entries)));
+      setHistory(activeSession.history);
+      setCreatedAt(activeSession.createdAt || Date.now());
+      setOpenTabs(restoredTabs);
     } else {
       // Fresh project: a brand-new empty chat — never carry the previous
       // project's conversation across the switch.
@@ -491,11 +732,80 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     entries,
     history,
     root,
+    userId,
   });
-  saveRef.current = { sessionId, createdAt, entries, history, root };
+  saveRef.current = { sessionId, createdAt, entries, history, root, userId };
+
+  /** Debounced cloud mirror of the ACTIVE session — every persisted
+   *  change reschedules; the timer fires one upsert against the
+   *  latest `saveRef` snapshot. Failure-tolerant by design: the hook's
+   *  error is swallowed here because the localStorage mirror already
+   *  holds the write (cloud is a durability layer, not a gate). */
+  const scheduleCloudSave = (title: string): void => {
+    if (!userId || !projectId) return;
+    if (cloudSaveTimerRef.current !== null) window.clearTimeout(cloudSaveTimerRef.current);
+    cloudSaveTimerRef.current = window.setTimeout(() => {
+      cloudSaveTimerRef.current = null;
+      const snap = saveRef.current;
+      if (!snap.entries.some((entry) => entry.role === "user")) return;
+      const updatedAt = Date.now();
+      saveAiSessionRef.current.mutate({
+        userId: snap.userId,
+        projectId,
+        sessionId: snap.sessionId,
+        title,
+        createdAt: snap.createdAt,
+        updatedAt,
+        dataJson: JSON.stringify({
+          id: snap.sessionId,
+          title,
+          createdAt: snap.createdAt,
+          updatedAt,
+          entries: snap.entries,
+          history: snap.history,
+        }),
+      });
+    }, 2500);
+  };
+
+  // Cloud → mirror merge. When the cloud read lands, sessions NEWER than
+  // their local copy overwrite it — that is what carries a conversation
+  // across browsers/profiles. The OPEN session is skipped (its truth is
+  // the in-memory state, possibly mid-run). Cloud failures are handled
+  // in the hook: the mirror just stays as-is.
+  useEffect(() => {
+    const cloud = cloudSessionsQuery.data;
+    if (!cloud || cloud.length === 0 || !projectId) return;
+    let local = loadSessions(projectId);
+    let changed = false;
+    for (const row of cloud) {
+      if (row.sessionId === sessionId) continue;
+      let parsed: AiSession | null = null;
+      try {
+        parsed = JSON.parse(row.dataJson) as AiSession;
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed.id !== "string" || !Array.isArray(parsed.entries)) continue;
+      const mine = local.find((session) => session.id === parsed!.id);
+      if (!mine || row.updatedAt > mine.updatedAt) {
+        local = [
+          { ...parsed, updatedAt: Math.max(parsed.updatedAt ?? 0, row.updatedAt) },
+          ...local.filter((session) => session.id !== parsed!.id),
+        ];
+        changed = true;
+      }
+    }
+    if (changed) {
+      // Mirror the store's own 20-session cap (aiSessions.MAX_SESSIONS).
+      const capped = local.slice(0, 20);
+      saveSessions(projectId, capped);
+      setSessions(capped);
+    }
+  }, [cloudSessionsQuery.data, projectId, sessionId]);
 
   useEffect(() => {
-    if (!projectId || !restoredRef.current) return;
+    if (!projectId || !sessionsRestored) return;
     // NEVER persist a welcome-only session — that husk would hijack the
     // next restore (it carried the newest timestamp).
     if (!entries.some((entry) => entry.role === "user")) return;
@@ -518,12 +828,24 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         tabs.map((tab) => (tab.id === sessionId ? { ...tab, title: savedCurrent.title } : tab)),
       );
     }
+    // Cloud mirror of the same change (debounced — bursts of entries/
+    // history updates while a run streams collapse into one upsert).
+    scheduleCloudSave(savedCurrent?.title ?? title);
   }, [projectId, entries, history, sessionId, createdAt]);
+
+  // Persist the open-tab strip on every change (new tab, close, switch,
+  // rename) — restore reads this back after a refresh. Guarded on the
+  // restored STATE (not the ref) so the mount-commit can never write the
+  // component's initial empty strip over the saved one.
+  useEffect(() => {
+    if (!projectId || !sessionsRestored) return;
+    saveOpenTabs(projectId, { ids: openTabs.map((tab) => tab.id), activeId: sessionId });
+  }, [projectId, openTabs, sessionId, sessionsRestored]);
 
   // Flush on unmount (switching sidebar views / navigating mid-run) —
   // the refs carry the latest snapshot past the closure.
-  const unmountRef = useRef({ projectId, sessionId, createdAt, entries, history, root });
-  unmountRef.current = { projectId, sessionId, createdAt, entries, history, root };
+  const unmountRef = useRef({ projectId, sessionId, createdAt, entries, history, root, userId });
+  unmountRef.current = { projectId, sessionId, createdAt, entries, history, root, userId };
   useEffect(
     () => () => {
       const snap = unmountRef.current;
@@ -539,6 +861,27 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         entries: snap.entries,
         history: snap.history,
       });
+      // Fire-and-forget cloud flush — completes on view switches (the
+      // page stays alive); a hard tab close keeps the debounced write.
+      if (snap.userId) {
+        const updatedAt = Date.now();
+        saveAiSessionRef.current.mutate({
+          userId: snap.userId,
+          projectId: snap.projectId,
+          sessionId: snap.sessionId,
+          title,
+          createdAt: snap.createdAt,
+          updatedAt,
+          dataJson: JSON.stringify({
+            id: snap.sessionId,
+            title,
+            createdAt: snap.createdAt,
+            updatedAt,
+            entries: snap.entries,
+            history: snap.history,
+          }),
+        });
+      }
     },
     [],
   );
@@ -643,6 +986,13 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
 
   function removeSession(id: string): void {
     setSessions(deleteSession(projectId, id));
+    // Cloud copy must go too — otherwise the next mount's cloud-to-mirror
+    // merge resurrects the deleted session (newer-wins sees a cloud row
+    // with no local copy and restores it). Resolved FRESH at delete time
+    // by the composite key — a cached query snapshot can be stale (a
+    // session created after the last fetch has no row in it, and its
+    // cloud delete then silently never fires). Fire-and-forget.
+    if (userId) deleteAiSessionRef.current.mutate({ userId, projectId, sessionId: id });
     // If the removed session held an open tab, close that tab too —
     // closeSessionTab handles the active-tab neighbour switch.
     if (openTabs.some((tab) => tab.id === id)) closeSessionTab(id);
@@ -927,9 +1277,405 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
               setMemory(addMemory(projectId, fact));
               push({ role: "activity", text: `Memory saved: ${fact}` });
             },
+            // Feature creation goes through the SAME useCreateFeature the
+            // modal uses. Undefined until the host project resolves — the
+            // tool then reports a readable error instead of failing blind.
+            // The active env rides along, so the feature lands in the SAME
+            // env this panel's feature list is scoped to.
+            createFeature: projectQuery.data
+              ? async (input) => {
+                  const feature = await createFeatureMutation.mutateAsync({
+                    projectId,
+                    name: input.name,
+                    envSlug: activeEnv?.envSlug,
+                    ...(input.githubLink ? { githubLink: input.githubLink } : {}),
+                  });
+                  await refreshFeatureList();
+                  return { id: feature.id, name: feature.name };
+                }
+              : undefined,
+            // Rename/delete resolve the feature by NAME first — an
+            // unknown or ambiguous name throws a readable error the
+            // model relays (and corrects) on the next turn.
+            //
+            // Both report the values the CALLER knows are true, never
+            // the mutation's mapped echo: the cloud's ack-shaped update
+            // response maps to name: undefined (observed live), which
+            // printed "undefined" into the tool result and sent the
+            // model chasing a failure that never existed.
+            updateFeature: projectQuery.data
+              ? async (input) => {
+                  const found = findFeature(input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  await updateFeatureMutation.mutateAsync({
+                    id: found.feature.id,
+                    projectId,
+                    patch: { name: input.newName },
+                  });
+                  await refreshFeatureList();
+                  return { id: found.feature.id, name: input.newName };
+                }
+              : undefined,
+            deleteFeature: projectQuery.data
+              ? async (input) => {
+                  const found = findFeature(input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  await deleteFeatureMutation.mutateAsync({
+                    id: found.feature.id,
+                    projectId,
+                  });
+                  await refreshFeatureList();
+                  return { id: found.feature.id, name: found.feature.name };
+                }
+              : undefined,
+            // Flow tools — same discipline as the feature tools: resolve
+            // names → ids HERE (the model only sees names), await the
+            // refetches before returning, and report values the caller
+            // knows are true rather than the mutation's mapped echo.
+            createFlow: projectQuery.data
+              ? async (input) => {
+                  const found = findFeature(input.featureName);
+                  if ("error" in found) throw new Error(found.error);
+                  const flow = await createFlowMutation.mutateAsync({
+                    projectId,
+                    featureId: found.feature.id,
+                    name: input.name,
+                    envSlug: activeEnv?.envSlug,
+                    ...(input.description ? { description: input.description } : {}),
+                    ...(input.steps && input.steps.length > 0 ? { steps: input.steps } : {}),
+                  });
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return { id: flow.id, name: flow.name, featureName: found.feature.name };
+                }
+              : undefined,
+            updateFlow: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  // `status` is required on every flow update (requiredOn: 3)
+                  // — echo the flow's CURRENT status unchanged; this tool
+                  // renames only. `?? "active"` preserves what the UI shows
+                  // for legacy records with no stored status.
+                  await updateFlowMutation.mutateAsync({
+                    id: found.flow.id,
+                    projectId,
+                    featureId: found.feature.id,
+                    status: found.flow.status ?? "active",
+                    patch: { name: input.newName },
+                  });
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return { id: found.flow.id, name: input.newName, featureName: found.feature.name };
+                }
+              : undefined,
+            deleteFlow: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.name);
+                  if ("error" in found) throw new Error(found.error);
+                  await deleteFlowMutation.mutateAsync({
+                    id: found.flow.id,
+                    projectId,
+                    featureId: found.feature.id,
+                  });
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return { id: found.flow.id, name: found.flow.name, featureName: found.feature.name };
+                }
+              : undefined,
+            // Test-case tools — reads are fresh gateway fetches, so a case
+            // written mid-run is visible to the very next tool call; the
+            // mutations are the spreadsheet's own (its cache invalidation
+            // rides along).
+            readCases: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const cases = await fetchTestCases(found.flow.id);
+                  return {
+                    featureName: found.feature.name,
+                    flowName: found.flow.name,
+                    cases: cases.map((c) => ({
+                      title: c.title,
+                      status: c.status,
+                      priority: c.priority,
+                      steps: c.steps,
+                      expectedResult: c.expectedResult,
+                      tags: c.tags,
+                    })),
+                  };
+                }
+              : undefined,
+            // Verification-target read — the Issue Tracker's Targets page
+            // data via a fresh gateway fetch (same per-user + env scoping
+            // the Targets page itself uses), so the AI answers "what
+            // targets are set?" from the real rows instead of claiming
+            // it can't see them. Undefined outside an env route — the
+            // tool then reports a readable error.
+            readTargets:
+              projectQuery.data && activeEnv
+                ? async () => {
+                    const targets = await fetchVerificationTargets(
+                      userId,
+                      activeEnv.projectId,
+                      activeEnv.envSlug,
+                    );
+                    return {
+                      envSlug: activeEnv.envSlug,
+                      targets: targets.map((t) => ({
+                        applicationName: t.applicationName,
+                        url: t.url,
+                        enabled: t.enabled,
+                        environment: t.environment,
+                        lastStatus: t.lastStatus,
+                        lastVerifiedAt: t.lastVerifiedAt,
+                      })),
+                    };
+                  }
+                : undefined,
+            // Secret read — the Secrets page's credential display rows,
+            // same fresh env-scoped fetch. Passwords ride the wire
+            // MASKED (the real values never leave the cloud), so this
+            // exposes exactly what the page shows — never a usable
+            // credential. Bindings join from the app's local mirror
+            // (the cloud row strips credentialId) so the AI can also
+            // answer "which target is this credential bound to?".
+            readSecrets:
+              projectQuery.data && activeEnv
+                ? async () => {
+                    const [secrets, targets] = await Promise.all([
+                      fetchSecrets(userId, activeEnv.projectId, activeEnv.envSlug),
+                      fetchVerificationTargets(userId, activeEnv.projectId, activeEnv.envSlug),
+                    ]);
+                    const bindings = readBindings(activeEnv);
+                    const targetName = new Map(
+                      targets.map((t) => [t.id, t.applicationName]),
+                    );
+                    return {
+                      envSlug: activeEnv.envSlug,
+                      secrets: secrets.map((s) => ({
+                        name: s.name,
+                        email: s.email,
+                        passwordMasked: s.passwordMasked,
+                        enabled: s.enabled,
+                        boundTargets: (bindings[s.id] ?? []).flatMap((id) => {
+                          const name = targetName.get(id);
+                          return name ? [name] : [];
+                        }),
+                      })),
+                    };
+                  }
+                : undefined,
+            // Scope read — the Scopes page's per-env check selection plus
+            // the device preset, fresh gateway fetches. The env row id is
+            // resolved first (check rows key off blx_Environments.ItemId);
+            // when it can't be resolved the tool reports the deployment
+            // gap instead of pretending the scope is empty.
+            readScope:
+              projectQuery.data && activeEnv
+                ? async () => {
+                    const envs = await fetchEnvironments(activeEnv.projectId);
+                    const environmentId =
+                      envs.find((e) => e.slug === activeEnv.envSlug)?.id ?? "";
+                    if (!environmentId) {
+                      return {
+                        envSlug: activeEnv.envSlug,
+                        deploymentGap: true,
+                        checks: [],
+                      };
+                    }
+                    const [checks, pref] = await Promise.all([
+                      fetchVerificationChecks(
+                        activeEnv.projectId,
+                        environmentId,
+                      ),
+                      fetchUserPreference(userId),
+                    ]);
+                    return {
+                      envSlug: activeEnv.envSlug,
+                      ...(pref.device ? { device: pref.device } : {}),
+                      checks: checks.map((c) => ({
+                        checkId: c.checkId,
+                        label: c.label,
+                        description: c.description,
+                        enabled: c.enabled,
+                        source: c.source,
+                        ...(c.recommended ? { recommended: true } : {}),
+                      })),
+                    };
+                  }
+                : undefined,
+            createCase: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  // Skeleton-first (same rule as the bulk writer): a
+                  // one-off case lands IN the first seeded row before
+                  // any new row is appended.
+                  const existing = await fetchTestCases(found.flow.id);
+                  const target = skeletonRowsOf(existing)[0];
+                  if (target) {
+                    await updateTestCaseMutation.mutateAsync({
+                      id: target.id,
+                      featureId: found.flow.featureId,
+                      flowId: found.flow.id,
+                      status: (target.status ?? "untested") as TestCase["status"],
+                      title: input.title,
+                      ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                      ...(input.expectedResult !== undefined
+                        ? { expectedResult: input.expectedResult }
+                        : {}),
+                      ...(input.priority ? { priority: input.priority } : {}),
+                      ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
+                    });
+                  } else {
+                    await addTestCaseMutation.mutateAsync({
+                      featureId: found.flow.featureId,
+                      flowId: found.flow.id,
+                      title: input.title,
+                      ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                      ...(input.expectedResult !== undefined
+                        ? { expectedResult: input.expectedResult }
+                        : {}),
+                      ...(input.priority ? { priority: input.priority } : {}),
+                      ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
+                    });
+                  }
+                  return { title: input.title, flowName: found.flow.name };
+                }
+              : undefined,
+            // Bulk writer — ROW-PER-SCENARIO IS ENFORCED HERE, in code:
+            // the model hands over its scenario ledger once and this loop
+            // writes every entry as its own registry row with its run
+            // status. Observed live: left to its own discipline, the model
+            // kept summarizing the run into a handful of cases instead of
+            // writing each edge/worst case separately.
+            //
+            // SKELETON-FIRST IS ALSO ENFORCED HERE: the sheet's seeded
+            // rows ("Test case 1..10" / "New test case") are FILLED with
+            // the ledger's first scenarios before a single new row is
+            // inserted. Observed live: the writer appended 20 real rows
+            // under a flow whose 10 empty skeleton rows sat above them —
+            // a junk band the user then had to stare at. New rows are
+            // added ONLY once the skeleton is exhausted.
+            writeCases: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const existing = await fetchTestCases(found.flow.id);
+                  const skeleton = skeletonRowsOf(existing);
+                  let written = 0;
+                  let filled = 0;
+                  const titles: string[] = [];
+                  for (const c of input.cases) {
+                    const target = skeleton[filled];
+                    if (target) {
+                      await updateTestCaseMutation.mutateAsync({
+                        id: target.id,
+                        featureId: found.flow.featureId,
+                        flowId: found.flow.id,
+                        status: (c.status ?? target.status ?? "untested") as TestCase["status"],
+                        title: c.title,
+                        ...(c.steps !== undefined ? { steps: c.steps } : {}),
+                        ...(c.expectedResult !== undefined ? { expectedResult: c.expectedResult } : {}),
+                        ...(c.actualResult !== undefined ? { actualResult: c.actualResult } : {}),
+                        ...(c.priority ? { priority: c.priority } : {}),
+                        ...(c.tags && c.tags.length > 0 ? { tags: c.tags } : {}),
+                      });
+                      filled += 1;
+                    } else {
+                      await addTestCaseMutation.mutateAsync({
+                        featureId: found.flow.featureId,
+                        flowId: found.flow.id,
+                        title: c.title,
+                        ...(c.steps !== undefined ? { steps: c.steps } : {}),
+                        ...(c.expectedResult !== undefined ? { expectedResult: c.expectedResult } : {}),
+                        ...(c.actualResult !== undefined ? { actualResult: c.actualResult } : {}),
+                        ...(c.status ? { status: c.status } : {}),
+                        ...(c.priority ? { priority: c.priority } : {}),
+                        ...(c.tags && c.tags.length > 0 ? { tags: c.tags } : {}),
+                      });
+                    }
+                    written += 1;
+                    titles.push(c.title);
+                  }
+                  await refreshFeatureList();
+                  await refreshFeatureFlows(found.feature.id);
+                  return {
+                    written,
+                    filled,
+                    flowName: found.flow.name,
+                    featureName: found.feature.name,
+                    titles,
+                  };
+                }
+              : undefined,
+            editCase: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const caseFound = await findCaseInFlow(
+                    found.flow.id,
+                    found.flow.name,
+                    input.title,
+                  );
+                  if ("error" in caseFound) throw new Error(caseFound.error);
+                  const row = caseFound.row;
+                  const nextTitle = input.newTitle ?? row.title;
+                  await updateTestCaseMutation.mutateAsync({
+                    id: row.id,
+                    featureId: found.flow.featureId,
+                    flowId: found.flow.id,
+                    // requiredOn: "Both" echoes — fill from the CURRENT row
+                    // anything the caller didn't ask to change.
+                    status: (input.status ?? row.status) as TestCase["status"],
+                    title: nextTitle,
+                    ...(input.steps !== undefined ? { steps: input.steps } : {}),
+                    ...(input.expectedResult !== undefined
+                      ? { expectedResult: input.expectedResult }
+                      : {}),
+                    ...(input.actualResult !== undefined
+                      ? { actualResult: input.actualResult }
+                      : {}),
+                    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+                    ...(input.tags !== undefined ? { tags: input.tags } : {}),
+                  });
+                  return { title: nextTitle, flowName: found.flow.name };
+                }
+              : undefined,
+            deleteCase: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const caseFound = await findCaseInFlow(
+                    found.flow.id,
+                    found.flow.name,
+                    input.title,
+                  );
+                  if ("error" in caseFound) throw new Error(caseFound.error);
+                  const row = caseFound.row;
+                  // The auto-created placeholder rows the spreadsheet
+                  // stamps on first open are isDeletable: false — the UI
+                  // refuses them and so does this tool.
+                  if (!row.isDeletable) {
+                    throw new Error(
+                      `"${row.title}" is a placeholder row managed by the Test Cases sheet and cannot be deleted.`,
+                    );
+                  }
+                  await deleteTestCaseMutation.mutateAsync({
+                    id: row.id,
+                    flowId: found.flow.id,
+                  });
+                  return { title: row.title, flowName: found.flow.name };
+                }
+              : undefined,
           },
           // Project memory rides into the system prompt every turn.
           memory: memory.map((entry) => entry.text),
+          // Prior-conversation digests — cross-session recall. Built from
+          // the sessions store (cloud-merged), so a fresh chat still knows
+          // what every earlier conversation covered.
+          priorSessions: priorSessionDigest,
           planOnly: planPhase,
           noWorkspace: !root,
           project: aiProject,
@@ -965,7 +1711,14 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         const boundHit = /Stopped after \d+ tool turns/.test(result.text);
         if (boundHit && continuation < MAX_CONTINUATIONS && !controller.signal.aborted) {
           continuation += 1;
-          turnPrompt = "Continue — finish ALL remaining steps, then give the final pass/fail report. Use tools.";
+          // Registry-duplication guard (observed live): a long QA run
+          // continues after the turn bound, and the continued model
+          // re-created a parallel feature/flow/case set because it no
+          // longer "saw" what the earlier turns had made. The read-first
+          // rule is restated here because the continuation turn is where
+          // it gets lost.
+          turnPrompt =
+            "Continue — finish ALL remaining steps, then give the final pass/fail report. Use tools. IMPORTANT: earlier turns of THIS run may have already created features/flows/test cases in the registry — read the relevant flows (lattice_read_cases) BEFORE creating anything and record results against those existing entries; never create a parallel set.";
           sealStreaming();
           push({ role: "activity", text: `auto: continuing (${continuation}/${MAX_CONTINUATIONS})` });
           continue;

@@ -229,10 +229,6 @@ export default {
           from: { opacity: "0", transform: "scale(0.98)" },
           to: { opacity: "1", transform: "scale(1)" },
         },
-        "chat-in": {
-          from: { opacity: "0", transform: "translateY(12px) scale(0.98)" },
-          to: { opacity: "1", transform: "translateY(0) scale(1)" },
-        },
         // Top-sheet variant for the announcements modal — slides the
         // panel from off-screen above the viewport down to its pinned
         // top position, then back off-screen on close. Pairs with a
@@ -268,24 +264,6 @@ export default {
           from: { strokeDashoffset: "0" },
           to: { strokeDashoffset: "-6" },
         },
-        // Pulsing neon halo for the AI Assistant launcher — see §6.7 +
-        // §9.1. The keyframe breathes between a tight indigo core and
-        // a wider violet bloom, plus a fading ring that radiates
-        // outward (the "AI is alive" tell). The constant drop shadow
-        // stays put so the launcher remains anchored on the page.
-        // Slow cycle (8s) and very low opacities / tight spreads so
-        // the halo reads as ambient rather than aggressive — about
-        // 1/5 of the original keyframe intensity.
-        "ai-glow": {
-          "0%, 100%": {
-            boxShadow:
-              "0 0 0 0 rgba(99,102,241,0.09), 0 0 6px 0 rgba(139,92,246,0.06), 0 12px 40px -8px rgba(99,102,241,0.45)",
-          },
-          "50%": {
-            boxShadow:
-              "0 0 0 4px rgba(99,102,241,0), 0 0 12px 2px rgba(139,92,246,0.10), 0 12px 40px -8px rgba(99,102,241,0.45)",
-          },
-        },
         // Radiating signal ping for the sidebar's Mail row — a small
         // ring that scales up and fades out from the icon's top-left
         // corner, like a broadcast/sonar pulse. Two rings run staggered
@@ -308,7 +286,6 @@ export default {
         "slide-up": "slide-up 200ms ease-out",
         "slide-down": "slide-down 200ms ease-out",
         "scale-in": "scale-in 180ms ease-out",
-        "chat-in": "chat-in 220ms cubic-bezier(0.16, 1, 0.3, 1)",
         "dialog-from-top": "dialog-from-top 280ms cubic-bezier(0.16, 1, 0.3, 1)",
         "dialog-to-top": "dialog-to-top 220ms cubic-bezier(0.4, 0, 1, 1)",
         "dialog-from-right": "dialog-from-right 280ms cubic-bezier(0.16, 1, 0.3, 1)",
@@ -316,10 +293,6 @@ export default {
         "progress-pulse": "progress-pulse 1.8s ease-in-out infinite",
         "rotate-stroke": "rotate-stroke 1.2s linear infinite",
         "signal-wave": "signal-wave 2.2s cubic-bezier(0, 0, 0.2, 1) infinite",
-        // 8s — ambient breathing. One beat every 8 seconds; slow
-        // enough to feel like the launcher is gently alive rather
-        // than pulsing for attention.
-        "ai-glow": "ai-glow 8s ease-in-out infinite",
       },
     },
   },

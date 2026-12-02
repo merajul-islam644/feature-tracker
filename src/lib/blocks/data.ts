@@ -122,19 +122,7 @@ export interface CloudFlow {
   LastUpdatedBy?: string;
 }
 
-export interface CloudChatMessage {
-  ItemId: string;
-  sessionId: string;
-  role: string;
-  content: string;
-  actionsJson?: string;
-  CreatedDate: string;
-  LastUpdatedDate: string;
-  CreatedBy?: string;
-}
-
-// Direct (member-to-member) messages. Unlike ChatMessage (a user's private
-// thread with the AI assistant), these rows are WRITTEN by the sender but
+// Direct (member-to-member) messages. These rows are WRITTEN by the sender but
 // READ by the recipient — so the list hooks filter on `senderId` /
 // `recipientId` columns instead of the platform's CreatedBy. `readAt` rides
 // as a plain string ("" while unread) because Blocks Data fields are
@@ -608,7 +596,6 @@ export function toProject(p: CloudProject): Project {
       }
     } catch {
       // Corrupt JSON — drop the field but keep the project record intact.
-      // Mirrors toChatMessage's graceful fallback for `actionsJson`.
     }
   }
   // Same JSON-as-string pattern as `customEnvs`. Validated loosely: every
@@ -805,8 +792,7 @@ function narrowOrUndefined<T extends string>(
 
 // Reparse a JSON-encoded blob into a narrow shape; corrupt / missing
 // payloads surface as `undefined` so the UI side keeps the field empty
-// instead of throwing. Mirrors the `toChatMessage` `actionsJson` and
-// `toProject` `customEnvs` graceful fallbacks.
+// instead of throwing. Mirrors the `toProject` `customEnvs` graceful fallback.
 function parseJsonArray<T>(raw: string | undefined): T[] | undefined {
   if (!raw) return undefined;
   try {
@@ -919,47 +905,6 @@ export function toIssue(i: CloudIssue): Issue {
     envSlug: i.envSlug ?? "",
     environmentId: i.environmentId ?? "",
     targetId: i.targetId,
-  };
-}
-
-// --- Chat adapter -----------------------------------------------------------
-//
-// `actionsJson` is the JSON-serialised `ChatAction[]` because the Blocks Data
-// schema field types are primitives (the JSON-string trick is the same one the
-// SDK uses for `filter` / `sort` parameters). Parse on read; serialise on write.
-export interface ChatActionLike {
-  id: string;
-  label: string;
-  kind: string;
-  payload?: Record<string, unknown>;
-}
-
-export interface PersistedChatMessage {
-  id: string;
-  sessionId: string;
-  role: "user" | "assistant" | "system";
-  content: string;
-  timestamp: string;
-  actions?: ChatActionLike[];
-}
-
-export function toChatMessage(c: CloudChatMessage): PersistedChatMessage {
-  let actions: ChatActionLike[] | undefined;
-  if (c.actionsJson) {
-    try {
-      const parsed = JSON.parse(c.actionsJson);
-      if (Array.isArray(parsed)) actions = parsed as ChatActionLike[];
-    } catch {
-      // Corrupt row — drop the actions but keep the message.
-    }
-  }
-  return {
-    id: c.ItemId,
-    sessionId: c.sessionId ?? "",
-    role: (c.role as PersistedChatMessage["role"]) ?? "assistant",
-    content: c.content ?? "",
-    timestamp: c.CreatedDate,
-    actions,
   };
 }
 
@@ -2056,7 +2001,7 @@ export function unwrapPaged<T>(raw: unknown): { items: T[]; totalCount: number }
 // Scoped here (business artifacts that belong to an org): Project, Feature,
 // Flow, Environment, TestCase, FlowComment, Announcement, and the Issue
 // Tracker set. Deliberately NOT scoped (people-scoped surfaces that must
-// stay visible across orgs): ChatMessage, DirectMessage, CallSignal,
+// stay visible across orgs): DirectMessage, CallSignal,
 // Notification, MailMessage/MailAddress, UserProfile, UserAiConfig,
 // UserAvatarConfig, MemberProject, UserPreference, HiddenAnnouncement,
 // UserNote, PlaywrightScript. `get(itemId)` stays unscoped too — ids are
@@ -2128,15 +2073,6 @@ export const flowsCollection = scopedCollection<CloudFlow>("Flow", {
   // data rather than the "—" fallback.
   fields: ["title", "description", "steps", "status", "stack", "featureId", "envSlug", "environmentId", "clonedFromFlowId", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
 });
-export const chatMessagesCollection = blocksClient.data.collection<CloudChatMessage>("ChatMessage", {
-  // `CreatedBy` MUST be selected: useChatHistory / useChatSessions /
-  // delete / rename all filter with `createdByFilter(userId)`, and the
-  // gateway silently drops any filter clause whose field is missing from
-  // this selector — the whole thread came back empty after a reload
-  // (history + session list zero rows) while the writes themselves
-  // succeeded. Same lesson as the Flow / DirectMessage selectors above.
-  fields: ["sessionId", "role", "content", "actionsJson", "CreatedBy", "CreatedDate", "LastUpdatedDate"],
-});
 // `senderId` / `recipientId` MUST both be in the selector: the inbox and
 // outbox reads filter on them, and the gateway drops filter clauses whose
 // field isn't selected (the same silent no-op that caused the duplicate-
@@ -2147,6 +2083,34 @@ export const chatMessagesCollection = blocksClient.data.collection<CloudChatMess
 // every call-log pill.
 export const directMessagesCollection = blocksClient.data.collection<CloudDirectMessage>("DirectMessage", {
   fields: ["senderId", "recipientId", "content", "readAt", "attachmentFileId", "reactions", "editedAt", "deletedAt", "messageType", "callSummary", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
+});
+// --- Chat signals (instant delivery + typing for member chat) -------------
+//
+// Tiny protocol rows written by the chat signal layer (chatSignals.ts).
+// The notifier SERVICE was live-tested first and is not browser-viable:
+// its unread endpoint requires a GET request body, which browsers cannot
+// send (Fetch throws, XHR silently drops), and GetNotifications persists
+// app-written rows but never lists them back. So the receiver rides the
+// Data Gateway — the same proven pattern as DirectMessage/CallSignal —
+// with the 5s messages poll kept as the durability net.
+export interface CloudChatSignal {
+  ItemId: string;
+  senderId: string;
+  recipientId: string;
+  /** `'message' | 'typing'` — see the schema's kind description. */
+  kind: string;
+  /** DirectMessage ItemId for 'message' signals; empty for 'typing'. */
+  messageId?: string;
+  CreatedDate: string;
+  LastUpdatedDate: string;
+}
+// `recipientId` MUST be selected — the reader polls with
+// `filter: { recipientId: me }`, and an unselected filter column is a
+// silent no-op at the gateway (the same rule as every per-user
+// collection above). `CreatedDate` rides along: it is the reader's
+// cursor (process rows newer than the last-seen timestamp).
+export const chatSignalsCollection = blocksClient.data.collection<CloudChatSignal>("ChatSignal", {
+  fields: ["senderId", "recipientId", "kind", "messageId", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
 });
 // `callerId` AND `recipientId` MUST both be in the selector — the active-
 // signal read uses two list calls (outbox `callerId: me` + inbox
@@ -2339,6 +2303,24 @@ export const hiddenAnnouncementsCollection = blocksClient.data.collection<CloudH
 // silently dropped — same lesson as every other env-scoped collection.
 export const userNotesCollection = blocksClient.data.collection<CloudUserNote>("UserNote", {
   fields: ["userId", "padType", "rowsJson", "updatedAt", "CreatedBy", "CreatedDate", "LastUpdatedBy", "LastUpdatedDate"],
+});
+
+// Per-user AI chat session snapshots (the embedded workbench AI panel).
+// `userId` + `projectId` + `sessionId` MUST be selected: the read filters
+// on all three and the upsert echoes them on PATCH (all requiredOn:
+// "Both"). `dataJson` carries the whole session snapshot as one string.
+export type CloudAiSession = {
+  ItemId?: string;
+  userId?: string;
+  projectId?: string;
+  sessionId?: string;
+  title?: string;
+  dataJson?: string;
+  updatedAt?: string;
+  CreatedDate?: string;
+};
+export const aiSessionsCollection = blocksClient.data.collection<CloudAiSession>("AiSession", {
+  fields: ["userId", "projectId", "sessionId", "title", "dataJson", "updatedAt", "CreatedDate"],
 });
 
 // `blx_PlaywrightScripts` carries every filter field in the selector —

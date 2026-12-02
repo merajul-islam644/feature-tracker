@@ -58,7 +58,7 @@
     },
     {
       "name": "total",
-      "type": "Double",
+      "type": "String",
       "isArray": false,
       "isPIIData": false,
       "isUniqueData": false,
@@ -69,7 +69,7 @@
     },
     {
       "name": "passed",
-      "type": "Double",
+      "type": "String",
       "isArray": false,
       "isPIIData": false,
       "isUniqueData": false,
@@ -80,7 +80,7 @@
     },
     {
       "name": "failed",
-      "type": "Double",
+      "type": "String",
       "isArray": false,
       "isPIIData": false,
       "isUniqueData": false,
@@ -91,7 +91,7 @@
     },
     {
       "name": "durationSec",
-      "type": "Double",
+      "type": "String",
       "isArray": false,
       "isPIIData": false,
       "isUniqueData": false,
