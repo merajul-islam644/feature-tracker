@@ -2113,7 +2113,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     <div className="wb-view wb-ai-panel">
       <div className="wb-view-head wb-ai-head">
         <span className="wb-view-title wb-ai-title">
-          <Bot size={13} aria-hidden="true" />
+          <Bot size={18} aria-hidden="true" />
           AI
         </span>
         <span className="wb-view-actions">
