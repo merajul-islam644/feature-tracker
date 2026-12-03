@@ -89,6 +89,7 @@ import {
   useUpdateTestCase,
   useUserAiConfig,
 } from "@/lib/blocks/hooks";
+import { presignUpload, uploadToPresignedUrl } from "@/lib/blocks/files";
 import { useActiveEnv } from "@/contexts/ActiveEnvContext";
 import { useAuth } from "@/hooks/useAuth";
 import { readBindings } from "@/lib/issueTrackerBindings";
@@ -156,6 +157,18 @@ const skeletonRowsOf = function <T extends { title: string; order?: string }>(ca
 
 function copyText(text: string): void {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
+}
+
+/** base64 → bytes for uploads built from workspace reads (the raw-image
+ *  seam returns base64, presign PUT wants a Blob). The atob loop, not
+ *  fetch(dataUrl): no re-encode, no CSP surprises. Typed to the exact
+ *  ArrayBuffer backing so it satisfies BlobPart under TS 5.6's generic
+ *  Uint8Array. */
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes;
 }
 
 /** Copy an inline screenshot's bytes to the clipboard. A refusing
@@ -1619,6 +1632,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                       steps: c.steps,
                       expectedResult: c.expectedResult,
                       tags: c.tags,
+                      mediaName: c.mediaName,
                     })),
                   };
                 }
@@ -1970,6 +1984,70 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                     flowId: found.flow.id,
                   });
                   return { title: row.title, flowName: found.flow.name };
+                }
+              : undefined,
+            // Media attach — turns a saved qa-evidence screenshot into the
+            // case's REAL attachment: bytes read through the workspace seam,
+            // uploaded provider-direct (presign → PUT, never through the
+            // Blocks API host), then PATCHed as mediaName + mediaFileId —
+            // the identical pipeline the sheet's paperclip uses, so the
+            // preview modal and download URL just work. ONE media per case
+            // (the registry's column shape): a second attach REPLACES, and
+            // `replaced` tells the model to say so.
+            attachCaseMedia: projectQuery.data
+              ? async (input) => {
+                  const found = findFlow(input.featureName, input.flowName);
+                  if ("error" in found) throw new Error(found.error);
+                  const caseFound = await findCaseInFlow(
+                    found.flow.id,
+                    found.flow.name,
+                    input.title,
+                  );
+                  if ("error" in caseFound) throw new Error(caseFound.error);
+                  const row = caseFound.row;
+                  if (!root) {
+                    throw new Error(
+                      "No workspace folder is open — the evidence file lives in the open workspace. Open the folder (Explorer → Open Folder) and retry.",
+                    );
+                  }
+                  const raw = await localFolder.readRawImage({
+                    root,
+                    // Windows-style separators sometimes echo back from the
+                    // model; the workspace seam speaks forward slashes only.
+                    path: input.path.replace(/\\/g, "/"),
+                  });
+                  if (!raw) {
+                    throw new Error(
+                      `"${input.path}" was not found under the open workspace — the capture may have been moved/deleted, or it never landed. Check the Explorer tree and re-take the screenshot if needed.`,
+                    );
+                  }
+                  const fileName = input.path.split(/[\\/]/).pop() || "evidence";
+                  const { uploadUrl, fileId } = await presignUpload({
+                    fileName,
+                    contentType: raw.mime,
+                    tags: "test-case-media",
+                  });
+                  await uploadToPresignedUrl(
+                    uploadUrl,
+                    new Blob([base64ToBytes(raw.content)], { type: raw.mime }),
+                    raw.mime,
+                  );
+                  await updateTestCaseMutation.mutateAsync({
+                    id: row.id,
+                    featureId: found.flow.featureId,
+                    flowId: found.flow.id,
+                    // requiredOn: "Both" echoes — same as editCase.
+                    status: row.status as TestCase["status"],
+                    title: row.title,
+                    mediaName: fileName,
+                    mediaFileId: fileId,
+                  });
+                  return {
+                    title: row.title,
+                    flowName: found.flow.name,
+                    mediaName: fileName,
+                    replaced: Boolean(row.mediaFileId),
+                  };
                 }
               : undefined,
           },
