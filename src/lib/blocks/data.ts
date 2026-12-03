@@ -1331,6 +1331,10 @@ export interface CloudTestCase {
   assignedTo?: string;
   order?: string;
   tags?: string[];
+  /** Display name of an uploaded pic/video; bytes live in Blocks storage. */
+  mediaName?: string;
+  /** Blocks storage fileId backing `mediaName` (for download URLs). */
+  mediaFileId?: string;
   isDeletable?: boolean;
   CreatedDate: string;
   LastUpdatedDate: string;
@@ -1352,6 +1356,10 @@ export interface TestCase {
   /** Sparse stringified integer ("0", "10", "20", ...). Smaller sorts first. */
   order: string;
   tags: string[];
+  /** Display name of the attached pic/video ("" when none). */
+  mediaName: string;
+  /** Blocks storage fileId backing `mediaName` ("" when none). */
+  mediaFileId: string;
   /**
    * Whether the row can be deleted from the spreadsheet UI. The 10
    * placeholder rows the spreadsheet auto-creates when a feature
@@ -1395,6 +1403,10 @@ export function toTestCase(t: CloudTestCase): TestCase {
     assignedTo: t.assignedTo ?? "",
     order: t.order ?? "",
     tags: Array.isArray(t.tags) ? t.tags : [],
+    // Media attachment ("" when the row has none) — legacy rows predate
+    // the media columns, so both default to empty string.
+    mediaName: t.mediaName ?? "",
+    mediaFileId: t.mediaFileId ?? "",
     // `isDeletable` defaults to `true` when missing. This is a
     // forward-compat choice: rows written before the field existed
     // (or by integrations that never stamp it) stay editable, and
@@ -2513,6 +2525,8 @@ export const testCasesCollection = scopedCollection<CloudTestCase>(
       "order",
       "tags",
       "isDeletable",
+      "mediaName",
+      "mediaFileId",
       "CreatedBy",
       "CreatedDate",
       "LastUpdatedBy",

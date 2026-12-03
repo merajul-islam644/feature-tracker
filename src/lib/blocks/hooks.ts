@@ -2750,6 +2750,10 @@ export interface UpdateTestCaseInput {
   assignedTo?: string;
   order?: string;
   tags?: string[];
+  /** Display name of an attached pic/video (media upload column). */
+  mediaName?: string;
+  /** Blocks storage fileId backing `mediaName`. */
+  mediaFileId?: string;
 }
 
 /**
@@ -2789,6 +2793,8 @@ export function useUpdateTestCase(): UseMutationResult<
           : {}),
         ...(patch.order !== undefined ? { order: patch.order } : {}),
         ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+        ...(patch.mediaName !== undefined ? { mediaName: patch.mediaName } : {}),
+        ...(patch.mediaFileId !== undefined ? { mediaFileId: patch.mediaFileId } : {}),
       } as Partial<CloudTestCase>)) as { data?: CloudTestCase } | CloudTestCase;
       const item =
         "data" in updated && updated.data
