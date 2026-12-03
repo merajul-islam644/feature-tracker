@@ -57,6 +57,7 @@ import {
   CODE_FILE_EXTENSIONS,
   IMPORT_MAX_FILE_BYTES,
   collectImportedHelpers,
+  isImagePath,
   isRunnableSpecPath,
   pathSkipReason,
   workbenchPathFilter
@@ -921,8 +922,11 @@ export function useTestWorkspace(project: Project) {
 
   const ensureLoaded = useCallback(async (targets: string[]): Promise<Record<string, string>> => {
     if (!root) return {};
+    // Images never enter the TEXT pipeline — a utf8 read of a PNG is
+    // garbage that would poison the editor; the image preview fetches
+    // its own bytes through io.readImage.
     const missing = targets.filter((path) =>
-      path.length > 0 && contents[path] === undefined && !loadingRef.current.has(path)
+      path.length > 0 && !isImagePath(path) && contents[path] === undefined && !loadingRef.current.has(path)
     );
     if (missing.length === 0) return {};
     const fetched: Record<string, string> = {};
@@ -1106,6 +1110,34 @@ export function useTestWorkspace(project: Project) {
       return false;
     } finally {
       setOpening(false);
+    }
+  }
+
+  /** Re-list the workspace from disk WITHOUT the full folder-open side
+   *  effects (no contents reset, no binding publish, no toast) — files
+   *  created behind the app's back (the AI's qa-evidence/ screenshots,
+   *  a terminal-touching build) appear in the Explorer the moment this
+   *  runs. A failed re-list keeps the current tree; the next refresh
+   *  retries. */
+  async function refreshTree(): Promise<void> {
+    if (!root || opening) return;
+    try {
+      const { tree, exists } = fsaRoot
+        ? await listFsaTree(fsaRoot)
+        : await io.listTree({ root });
+      if (!exists) return;
+      const found: string[] = [];
+      const walk = (nodes: Awaited<ReturnType<typeof localFolder.listTree>>["tree"]) => {
+        for (const node of nodes) {
+          if (node.kind === "dir") walk(node.children ?? []);
+          else found.push(node.path);
+        }
+      };
+      walk(tree);
+      setPaths(workbenchPathFilter(found.filter((path) => pathSkipReason(path) === null)));
+    } catch {
+      /* keep the current tree — a transient runner hiccup must not
+         blank the Explorer */
     }
   }
 
@@ -1952,12 +1984,18 @@ export function useTestWorkspace(project: Project) {
     clearOutput,
     contentOf,
     savedContentOf,
+    /** Raw bytes of one workspace image (the editor's image preview —
+     *  the transport seam picks runner-raw or FSA automatically). */
+    readImage: (path: string) => io.readImage({ root: root ?? "", path }),
     isLoaded,
     isLoading,
     ensureLoaded,
     searchWorkspace,
     setContent,
     openFolder,
+    /** Re-list the workspace from disk (new files appear in the
+     *  Explorer) without the folder-open side effects. */
+    refreshTree,
     /** Replace-guard: the intercepted folder pick + its confirm/dismiss. */
     pendingOpen,
     confirmOpen,

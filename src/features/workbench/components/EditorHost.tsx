@@ -12,11 +12,156 @@
 
 import { useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor, type OnMount } from "@monaco-editor/react";
-import { X } from "lucide-react";
+import { X, ZoomIn, ZoomOut } from "lucide-react";
 import { useT } from "../../../lib/testpilot/i18n";
+import { isImagePath } from "../../../lib/workspace/importFiles";
 import { languageOf } from "../model/treeModel";
 import { setActiveEditor } from "../lib/editorActions";
 import { attachPythonFile, pythonDidChange } from "../lib/lspClient";
+
+/** Image viewer — an image file in the workspace renders as a picture,
+ *  not as garbage text. Bytes come through the workspace transport seam
+ *  (runner /raw or FSA getFile), whatever backend owns this folder.
+ *
+ *  VS Code-style zoom: the DEFAULT is fit — the whole picture shrinks
+ *  into the pane, nothing ever crops. Zoom in / zoom out (buttons or
+ *  Ctrl+scroll) scale in 25% steps; a zoomed image is given EXPLICIT
+ *  pixel dimensions inside a pannable stage, so "bigger" can never cut
+ *  it — you scroll to reach any corner. Fit returns everything to view. */
+function ImagePreview({
+  path,
+  readImage,
+}: {
+  path: string;
+  readImage: (path: string) => Promise<{ mime: string; content: string } | null>;
+}) {
+  const [state, setState] = useState<{ url?: string; failed?: boolean }>({});
+  /** null = fit the pane; a number = scale ×(1 = 100%). */
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setState({});
+    setZoom(null);
+    setNatural(null);
+    let cancelled = false;
+    readImage(path)
+      .then((raw) => {
+        if (cancelled) return;
+        if (!raw) setState({ failed: true });
+        else setState({ url: `data:${raw.mime};base64,${raw.content}` });
+      })
+      .catch(() => {
+        if (!cancelled) setState({ failed: true });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, readImage]);
+
+  // Ctrl+scroll zoom — a native NON-passive listener (React's wheel
+  // handler is passive and could not preventDefault the browser zoom).
+  useEffect(() => {
+    const pane = paneRef.current;
+    if (!pane) return;
+    const onWheel = (event: WheelEvent): void => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      setZoom((current) => {
+        const base = current ?? 1;
+        return Math.min(5, Math.max(0.1, Number((base * (event.deltaY < 0 ? 1.25 : 0.8)).toFixed(2))));
+      });
+    };
+    pane.addEventListener("wheel", onWheel, { passive: false });
+    return () => pane.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const step = (direction: 1 | -1): void => {
+    setZoom((current) => {
+      const base = current ?? 1;
+      return Math.min(5, Math.max(0.1, Number((base * (direction > 0 ? 1.25 : 0.8)).toFixed(2))));
+    });
+  };
+
+  const openFull = (): void => {
+    if (!state.url) return;
+    try {
+      // data: URLs cannot be navigated to top-level — a blob copy can.
+      const [meta, b64] = state.url.split(",");
+      const mime = /:(.*?);/.exec(meta)?.[1] ?? "image/png";
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      window.open(blobUrl, "_blank");
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } catch {
+      /* opening the full size is a nicety — never a crash */
+    }
+  };
+
+  if (state.failed) {
+    return (
+      <div className="wb-image-preview wb-image-preview-empty">
+        Preview unavailable — the file may have been deleted or moved.
+      </div>
+    );
+  }
+  return (
+    <div className="wb-image-preview" ref={paneRef}>
+      <div className="wb-image-preview-toolbar">
+        <button aria-label="Zoom out" disabled={!state.url} onClick={() => step(-1)} title="Zoom out (Ctrl+scroll)" type="button">
+          <ZoomOut size={13} />
+        </button>
+        <span className="wb-image-preview-zoom">{zoom === null ? "Fit" : `${Math.round(zoom * 100)}%`}</span>
+        <button aria-label="Zoom in" disabled={!state.url} onClick={() => step(1)} title="Zoom in (Ctrl+scroll)" type="button">
+          <ZoomIn size={13} />
+        </button>
+        <button disabled={zoom === 1} onClick={() => setZoom(1)} title="Actual pixels (1:1)" type="button">
+          100%
+        </button>
+        <button disabled={zoom === null} onClick={() => setZoom(null)} title="Fit the whole image" type="button">
+          Fit
+        </button>
+        <span className="wb-image-preview-toolbar-sep" />
+        <button disabled={!state.url} onClick={openFull} title="Open full size in a new tab" type="button">
+          Open full size
+        </button>
+        <span className="wb-image-preview-name">{path}</span>
+      </div>
+      <div className="wb-image-preview-stage" ref={stageRef}>
+        {state.url ? (
+          <img
+            alt={path}
+            className={zoom === null ? "fit" : "scaled"}
+            onDoubleClick={() => setZoom(null)}
+            onLoad={(event) => {
+              const w = event.currentTarget.naturalWidth;
+              const h = event.currentTarget.naturalHeight;
+              setNatural({ w, h });
+              // Images that fit the pane at 100% render 1:1 by default —
+              // pixel-perfect. The downscale-to-fit blur the full-size
+              // tab never has only applies when the picture genuinely
+              // cannot fit; then Fit shrinks it and the zoom controls
+              // (100% / Ctrl+scroll) give the sharp view on demand.
+              const stage = stageRef.current;
+              if (stage && w <= stage.clientWidth - 32 && h <= stage.clientHeight - 32) setZoom(1);
+            }}
+            src={state.url}
+            style={
+              zoom !== null && natural
+                ? { width: Math.round(natural.w * zoom), height: Math.round(natural.h * zoom) }
+                : undefined
+            }
+            title="Double-click to fit · Ctrl+scroll to zoom"
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 /** Track the app's manual/auto theme so the editor matches the shell. */
 function useMonacoTheme(): "vs" | "vs-dark" {
@@ -55,7 +200,7 @@ const EDITOR_OPTIONS = {
   tabSize: 2
 };
 
-export function EditorHost({ path, value, originalValue, diff, loading, onExitDiff, onChange, onCursor, root, readOnly }: {
+export function EditorHost({ path, value, originalValue, diff, loading, onExitDiff, onChange, onCursor, root, readOnly, readImage }: {
   path: string;
   value: string;
   /** Baseline (loaded / pulled / pushed) content; the left side of the diff view. */
@@ -71,6 +216,9 @@ export function EditorHost({ path, value, originalValue, diff, loading, onExitDi
   root: string | null;
   /** Read-only editor (AI proposal review). */
   readOnly?: boolean;
+  /** Image byte fetcher (transport seam) — image paths render the
+   *  picture viewer instead of Monaco. */
+  readImage: (path: string) => Promise<{ mime: string; content: string } | null>;
   onChange: (content: string) => void;
   onCursor: (position: { line: number; col: number }) => void;
 }) {
@@ -117,7 +265,9 @@ export function EditorHost({ path, value, originalValue, diff, loading, onExitDi
 
   return (
     <div className="wb-editor">
-      {diff ? (
+      {path && isImagePath(path) ? (
+        <ImagePreview path={path} readImage={readImage} />
+      ) : diff ? (
         <>
           <div className="wb-diff-bar">
             <span className="wb-diff-label">
@@ -200,7 +350,10 @@ export function EditorHost({ path, value, originalValue, diff, loading, onExitDi
           }}
         />
       )}
-      {loading ? (
+      {/* Image paths never load text (ensureLoaded skips them), so this
+          overlay would sit over the picture forever like a watermark —
+          the image viewer is self-loading and never shows it. */}
+      {loading && !(path && isImagePath(path)) ? (
         <div className="wb-editor-loading">
           <span className="muted">{t("common.loading")}</span>
         </div>

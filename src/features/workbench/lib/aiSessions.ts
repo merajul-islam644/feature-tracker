@@ -21,7 +21,21 @@ export type ChatEntry =
     }
   | { role: "activity"; text: string }
   /** Collapsible "Thought" row — the model's interim plan text. */
-  | { role: "thought"; text: string; seconds: number };
+  | { role: "thought"; text: string; seconds: number }
+  /** Collapsible page snapshot — the accessibility tree a browser_snapshot
+   *  returned, so the user sees the AI's view of the page the moment it
+   *  lands. Text-only (clipped), so persistence stays tiny. */
+  | { role: "snapshot"; text: string }
+  /** Collapsible console / network evidence — the same live-visibility
+   *  contract as snapshots, for the other two browser read-outs. */
+  | { role: "console"; text: string }
+  | { role: "network"; text: string }
+  /** Inline screenshot a browser tool saved. `text` is the
+   *  workspace-relative path (qa-evidence/<file>.png) — bytes are
+   *  fetched on render, so persistence stays tiny (path strings only,
+   *  never base64 into localStorage). `root` is snapshotted per entry:
+   *  a session restored after the folder changed still resolves. */
+  | { role: "image"; text: string; root?: string; ts?: number };
 
 export type AiHistoryEntry = { role: "user" | "assistant"; content: string };
 

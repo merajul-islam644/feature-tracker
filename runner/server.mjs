@@ -1435,6 +1435,59 @@ app.post("/api/workbench/read", async (req, res) => {
   }
 });
 
+// Raw binary read for IMAGES ONLY (screenshots the chat panel renders
+// inline). /api/workbench/read is utf8-only, so an <img> had no way to
+// get bytes — this returns base64 + mime, restricted to image
+// extensions so it can never become a general binary-exfil route
+// (source archives, .env snapshots, executables all 415 here).
+const RAW_IMAGE_MIME = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+};
+const RAW_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+
+app.post("/api/workbench/raw", async (req, res) => {
+  const { root, path: target } = req.body ?? {};
+  if (!isPlainRoot(root) || !isRelPath(target) || target.length === 0) {
+    res.status(400).json({ error: "root and path are required" });
+    return;
+  }
+  const mime = RAW_IMAGE_MIME[path.extname(target).toLowerCase()];
+  if (!mime) {
+    res.status(415).json({ error: "only image files can be read raw" });
+    return;
+  }
+  const safe = safeResolveUserFolder(root, target);
+  if (!safe) {
+    res.status(403).json({ error: "bad path" });
+    return;
+  }
+  try {
+    const info = await stat(safe);
+    if (!info.isFile()) {
+      res.status(400).json({ error: "not a file" });
+      return;
+    }
+    if (info.size > RAW_IMAGE_MAX_BYTES) {
+      res.status(413).json({ error: `image too large (max ${RAW_IMAGE_MAX_BYTES} bytes)` });
+      return;
+    }
+    const buffer = await readFile(safe);
+    res.json({ mime, content: buffer.toString("base64") });
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.status(500).json({ error: String(error?.message || error).slice(0, 500) });
+  }
+});
+
 app.post("/api/workbench/write", async (req, res) => {
   const { root, path: target, content } = req.body ?? {};
   if (!isPlainRoot(root) || !isRelPath(target) || target.length === 0 || typeof content !== "string") {
@@ -1577,9 +1630,20 @@ app.post("/playwright/call", async (req, res) => {
     res.status(400).json({ error: "tool is required" });
     return;
   }
+  // The app passes its OPEN WORKSPACE root so screenshots land inside
+  // the user's picked folder (<root>/qa-evidence/) — visible in the
+  // file tree and readable by the AI's own tools — instead of the
+  // runner's CWD (an arbitrary, machine-dependent directory). An
+  // unresolvable root is IGNORED, not a 4xx: evidence saving must
+  // never break the browser call itself.
+  let evidenceDir;
+  if (typeof body.root === "string" && body.root.trim()) {
+    const safeRoot = safeResolveUserFolder(body.root, ".");
+    if (safeRoot) evidenceDir = path.join(safeRoot, "qa-evidence");
+  }
   try {
-    const result = await callPlaywrightTool(body.tool, body.arguments ?? {});
-    res.json({ tool: body.tool, result });
+    const result = await callPlaywrightTool(body.tool, body.arguments ?? {}, { evidenceDir });
+    res.json({ tool: body.tool, result: result.text, images: result.images });
   } catch (error) {
     res.status(502).json({
       error: "playwright_tool_failed",

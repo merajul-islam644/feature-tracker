@@ -645,6 +645,7 @@ export const fileIconsByExt: Record<string, IconComponent> = {
   "md": MarkdownSvg,
   "mdx": MdxSvg,
   "yaml": YamlSvg,
+  "yml": YamlSvg,
   "toml": TomlSvg,
   "xml": XmlSvg,
   "graphql": GraphqlSvg,

@@ -518,6 +518,7 @@ export function Workbench({ project, variant = "tests" }: {
                 }}
                 onCursor={setCursor}
                 path={aiProposals[aiReviewIndex]?.path ?? ""}
+                readImage={ws.readImage}
                 readOnly
                 root={ws.root}
                 value={aiProposals[aiReviewIndex]?.content ?? ""}
@@ -550,6 +551,7 @@ export function Workbench({ project, variant = "tests" }: {
                   onChange={(content) => ws.setContent(activePath, content)}
                   onCursor={setCursor}
                   path={activePath}
+                  readImage={ws.readImage}
                   root={ws.root}
                   value={ws.contentOf(activePath)}
                 />
@@ -593,6 +595,7 @@ export function Workbench({ project, variant = "tests" }: {
                 workbenchStore.pushAiProposal({ path, content, summary })
               }
               onApplyEdit={(path, content) => void ws.saveFileContent(path, content)}
+              onEvidenceSaved={() => void ws.refreshTree()}
               proposals={aiProposals}
               onAcceptAll={() => void acceptAllAiProposals()}
               onRejectAll={rejectAllAiProposals}

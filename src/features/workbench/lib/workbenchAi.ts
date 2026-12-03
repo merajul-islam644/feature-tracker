@@ -50,6 +50,18 @@ export type WorkbenchAiDeps = {
   openFile: (path: string) => Promise<void>;
   /** Persist one durable fact to project memory. */
   saveMemory: (text: string) => void;
+  /** Screenshots a browser tool just saved (workspace-relative
+   *  qa-evidence/ paths) — the panel renders each INLINE so the user
+   *  sees the capture instead of a bare path. */
+  onScreenshots?: (paths: string[]) => void;
+  /** A browser_snapshot just returned — its accessibility tree goes to
+   *  the panel as a collapsible bubble so the user watches the page
+   *  state the AI is navigating, live. */
+  onSnapshot?: (text: string) => void;
+  /** A browser_console_messages result — collapsible panel bubble. */
+  onConsole?: (text: string) => void;
+  /** A browser_network_requests result — collapsible panel bubble. */
+  onNetwork?: (text: string) => void;
   /** Create a tracked Feature in the HOST Lattice project — wired to the
    *  SAME useCreateFeature mutation the AddFeature modal uses, so the
    *  tester guard, wire-shape fixes, cache invalidation and inbox
@@ -348,7 +360,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "browser",
     description:
-      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. EVERY screenshot is auto-saved to disk under the runner's qa-evidence/ folder and the result names the saved path (qa-evidence/<name>.png) — cite that path as the Evidence Reference in bug reports and test cases.",
+      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. browser_take_screenshot {filename?: string, fullPage?: boolean} — pass fullPage: true for WHOLE-PAGE evidence; the default captures only the viewport and crops long pages. EVERY screenshot is auto-saved into the OPEN WORKSPACE at qa-evidence/<name>.png (visible in the user's file tree) and the result names the saved path — cite that path as the Evidence Reference in bug reports and test cases. Screenshots are ALSO shown inline in the chat automatically; you never need to re-describe the image pixel by pixel.",
     input_schema: {
       type: "object",
       properties: {
@@ -714,13 +726,29 @@ async function executeTool(
   // failure ended the run, and a follow-up "continue" found no trace of
   // the task). A failed browser call is now a readable tool RESULT the
   // model reacts to, and the run — with its full history — continues.
+  // A runner-connection failure reads as a bare "fetch failed" — a
+  // small model copies that verbatim as its final answer (live-observed
+  // when the runner restarted mid-run). Translating it into an explicit
+  // wait-and-retry instruction keeps the run alive and the answer real.
+  const runnerHint = (reason: string): string =>
+    /fetch failed|econnrefused|socket hang up|network error/i.test(reason)
+      ? "the runner is unreachable right now (likely restarting) — wait briefly and retry the SAME call"
+      : reason;
   if (name.startsWith("pw_")) {
     try {
-      const result = await localFolder.playwrightCall(name.slice(3), input);
+      // root rides along: the runner saves evidence INSIDE the open
+      // workspace (qa-evidence/) — same folder the user sees, on every
+      // machine, no runner-CWD guesswork.
+      const tool = name.slice(3);
+      const result = await localFolder.playwrightCall(tool, input, { root: deps.root });
+      if (result.images?.length) deps.onScreenshots?.(result.images);
+      if (tool === "browser_snapshot") deps.onSnapshot?.(result.result);
+      else if (tool === "browser_console_messages") deps.onConsole?.(result.result);
+      else if (tool === "browser_network_requests") deps.onNetwork?.(result.result);
       return clip(result.result, RESULT_CAP);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      return `Error: browser tool "${name.slice(3)}" failed — ${reason}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps.`;
+      return `Error: browser tool "${name.slice(3)}" failed — ${runnerHint(reason)}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps. NEVER answer with the raw error text alone.`;
     }
   }
   try {
@@ -841,11 +869,15 @@ async function executeTool(
         // is a readable RESULT with retry guidance, never a run-killer —
         // QA runs keep their ledger when a mid-crawl call fails.
         try {
-          const r = await localFolder.playwrightCall(tool, args);
+          const r = await localFolder.playwrightCall(tool, args, { root: deps.root });
+          if (r.images?.length) deps.onScreenshots?.(r.images);
+          if (tool === "browser_snapshot") deps.onSnapshot?.(r.result);
+          else if (tool === "browser_console_messages") deps.onConsole?.(r.result);
+          else if (tool === "browser_network_requests") deps.onNetwork?.(r.result);
           return clip(r.result, RESULT_CAP);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
-          return `Error: browser tool "${tool}" failed — ${reason}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps.`;
+          return `Error: browser tool "${tool}" failed — ${runnerHint(reason)}. Do NOT end the run on this error: re-snapshot the page (the element reference may have gone stale) and retry once; if it still fails, report this specific check as not performable and CONTINUE with the remaining steps. NEVER answer with the raw error text alone.`;
         }
       }
       case "workspace_git_status": {
@@ -1439,6 +1471,10 @@ export async function runWorkbenchAiTurn({
   gateway,
   onActivity,
   onPhase,
+  onScreenshots,
+  onSnapshot,
+  onConsole,
+  onNetwork,
   streaming,
   onTextDelta,
   signal,
@@ -1462,6 +1498,18 @@ export async function runWorkbenchAiTurn({
   onActivity?: (line: string) => void;
   /** "thinking" while a model call is in flight, "idle" after. */
   onPhase?: (phase: "thinking" | "idle") => void;
+  /** Screenshot files a browser tool just saved — the panel appends an
+   *  inline image bubble per path, the moment it lands. */
+  onScreenshots?: (paths: string[]) => void;
+  /** A browser_snapshot's accessibility tree — the panel appends a
+   *  collapsible snapshot bubble, the moment it lands. */
+  onSnapshot?: (text: string) => void;
+  /** A browser_console_messages result — the panel appends a
+   *  collapsible console bubble, the moment it lands. */
+  onConsole?: (text: string) => void;
+  /** A browser_network_requests result — the panel appends a
+   *  collapsible network bubble, the moment it lands. */
+  onNetwork?: (text: string) => void;
   /** Live text deltas while the model streams its answer. */
   onTextDelta?: (delta: string) => void;
   /** True → ask the gateway for SSE streaming. */
@@ -1711,10 +1759,22 @@ export async function runWorkbenchAiTurn({
       content: clip(lastText || "…", 2_000),
     });
     const results: string[] = [];
+    // onScreenshots/onSnapshot ride through deps — executeTool is where
+    // browser results (and their saved paths / page trees) land.
+    const toolDeps: WorkbenchAiDeps =
+      onScreenshots || onSnapshot || onConsole || onNetwork
+        ? {
+            ...deps,
+            ...(onScreenshots ? { onScreenshots } : {}),
+            ...(onSnapshot ? { onSnapshot } : {}),
+            ...(onConsole ? { onConsole } : {}),
+            ...(onNetwork ? { onNetwork } : {}),
+          }
+        : deps;
     for (const tool of toolUses) {
       toolCalls += 1;
       onActivity?.(describeToolCall(tool.name, tool.input ?? {}));
-      const outcome = await executeTool(tool.name, tool.input ?? {}, deps);
+      const outcome = await executeTool(tool.name, tool.input ?? {}, toolDeps);
       results.push(`[${tool.name}] ${outcome}`);
     }
     const resultsText = clip(results.join("\n\n"), 2_000);

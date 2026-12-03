@@ -11,8 +11,8 @@
 //   • headed by default — the user SEES the browser the chat drives.
 
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const MCP_PACKAGE = "@playwright/mcp@0.0.82";
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -57,7 +57,11 @@ function ensureChild() {
     // --isolated: the AI gets its OWN ephemeral browser — without this it
     // attached to the shared persistent profile and drove the SAME
     // browser window the developer is testing in.
-    [...(isWin ? ["/d", "/s", "/c", "npx"] : []), MCP_PACKAGE, "--isolated"],
+    // --viewport-size: the default 1036×566 viewport made every capture
+    // a cramped crop — screenshots missed half the page and accessibility
+    // snapshots kept truncating mid-form. A real desktop viewport fixes
+    // both the crawl and the evidence images.
+    [...(isWin ? ["/d", "/s", "/c", "npx"] : []), MCP_PACKAGE, "--isolated", "--viewport-size=1440,900"],
     { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
   );
   child = next;
@@ -185,14 +189,20 @@ export async function listPlaywrightTools() {
 }
 
 /** Evidence dir for QA runs — the bridge SAVES every image a browser
- *  tool returns (screenshots, failure captures) under qa-evidence/ in
- *  the runner's working directory and NAMES the path in the result.
- *  The chat AI's testing workflow cites these paths as the Evidence
- *  Reference, so the save is part of the contract — without it the
- *  model was told to cite files that never existed. */
-async function saveEvidence(name, block) {
+ *  tool returns (screenshots, failure captures) under qa-evidence/ and
+ *  NAMES the path in the result. The chat AI's testing workflow cites
+ *  these paths as the Evidence Reference, so the save is part of the
+ *  contract — without it the model was told to cite files that never
+ *  existed.
+ *
+ *  The dir comes from the CALLER: /playwright/call resolves the user's
+ *  OPEN WORKSPACE and passes <root>/qa-evidence — evidence lands inside
+ *  the folder the user has open (visible in the file tree, readable by
+ *  the AI's own workspace tools), on EVERY machine, not just wherever
+ *  the runner happened to be started from. No root → the runner's CWD
+ *  stays the fallback so bare runner consumers keep working. */
+async function saveEvidence(name, block, dir) {
   try {
-    const dir = join(process.cwd(), "qa-evidence");
     await mkdir(dir, { recursive: true });
     // Date.now() filenames — ISO colons are illegal on Windows.
     const ext = block.mimeType === "image/jpeg" ? ".jpg" : ".png";
@@ -205,14 +215,83 @@ async function saveEvidence(name, block) {
 }
 let evidenceSeq = 1;
 
-/** Forward one browser tool call; text parts joined, images saved to
- *  qa-evidence/ (path reported) instead of silently discarded. */
-export async function callPlaywrightTool(name, args) {
+/** Forward one browser tool call; text parts joined, images saved under
+ *  the evidence dir (workspace qa-evidence/ when a root rides along).
+ *  Returns { text, images } — `images` lists the saved workspace-relative
+ *  paths so the chat panel can render them INLINE instead of leaving the
+ *  user with a bare path nobody could open.
+ *
+ *  TWO save paths feed `images`:
+ *  1. image content blocks → saved here directly (older behavior);
+ *  2. @playwright/mcp@0.0.82's OWN file saves: browser_take_screenshot
+ *     (and console/network evidence) write the file THEMSELVES, relative
+ *     to the MCP child's cwd (= the runner's CWD — an arbitrary,
+ *     machine-dependent directory), and return a TEXT-ONLY result with
+ *     markdown links like [Screenshot](qa-evidence\foo.png). No image
+ *     block ever arrives, so the files are located, MOVED into the
+ *     workspace evidence dir, and reported — evidence lands inside the
+ *     folder the user has open, on every machine, and the panel can
+ *     render it. */
+const EVIDENCE_REF_RE = /qa-evidence[/\\]([A-Za-z0-9 _().\-\\/]+\.(?:png|jpe?g|webp|gif|bmp|svg|log|txt|json))/gi;
+
+async function collectReferencedEvidence(text, evidenceDir) {
+  const images = [];
+  const seen = new Set();
+  for (const match of text.matchAll(EVIDENCE_REF_RE)) {
+    const rel = `qa-evidence/${match[1].replace(/^[\\/]+/, "").replace(/\\/g, "/")}`;
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    // Where the MCP child wrote it: relative to ITS cwd (inherited from
+    // this process). Inside the evidence dir already → nothing to move.
+    const fileName = rel.slice("qa-evidence/".length);
+    const dest = join(evidenceDir, fileName);
+    if (dest === join(process.cwd(), "qa-evidence", fileName)) {
+      const inPlace = await stat(dest).catch(() => null);
+      if (inPlace?.isFile() && /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(fileName)) images.push(rel);
+      continue;
+    }
+    const src = join(process.cwd(), "qa-evidence", fileName);
+    const srcStat = await stat(src).catch(() => null);
+    if (!srcStat?.isFile()) continue;
+    try {
+      await mkdir(dirname(dest), { recursive: true });
+      await rename(src, dest);
+    } catch {
+      continue; // a move failure never breaks the browser call itself
+    }
+    if (/\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(fileName)) images.push(rel);
+  }
+  return images;
+}
+
+export async function callPlaywrightTool(name, args, opts = {}) {
+  const evidenceDir = opts.evidenceDir ?? join(process.cwd(), "qa-evidence");
   return enqueueTool(async () => {
     await ensureReady();
+    // Screenshots ALWAYS get a filename under qa-evidence/ — without one
+    // the official MCP saves into its own temp output dir and returns a
+    // path nothing downstream can find (live-observed: several captures
+    // in one run, only the ones the model itself named under
+    // qa-evidence/ ever surfaced). The model's chosen basename survives;
+    // any directory/traversal part of it is stripped.
+    let callArgs = args ?? {};
+    if (/screenshot/i.test(name)) {
+      const supplied = typeof callArgs.filename === "string" ? callArgs.filename.trim() : "";
+      const base =
+        supplied.replace(/\\/g, "/").split("/").pop() ||
+        `${name.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}-${evidenceSeq++}.png`;
+      callArgs = { ...callArgs, filename: `qa-evidence/${base}` };
+    }
+    // Network lists ALWAYS include static resources. The default (false)
+    // answers with a "11 static requests not shown" note — and on pages
+    // whose only traffic at call time is static, that note is the WHOLE
+    // result: the panel's network bubble rendered empty (live-observed).
+    if (name === "browser_network_requests" && callArgs.static !== true) {
+      callArgs = { ...callArgs, static: true };
+    }
     const res = await request(
       "tools/call",
-      { name, arguments: args ?? {} },
+      { name, arguments: callArgs },
       300_000,
     );
     if (res?.isError) {
@@ -223,18 +302,39 @@ export async function callPlaywrightTool(name, args) {
       throw new Error(`playwright tool ${name} failed${detail ? `: ${detail}` : ""}`);
     }
     const parts = [];
-    const saved = [];
-    let images = 0;
+    const images = [];
+    let failed = 0;
     for (const block of res?.content ?? []) {
       if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
       else if (block.type === "image") {
-        images += 1;
-        const path = await saveEvidence(name, block);
-        if (path) saved.push(path);
+        const path = await saveEvidence(name, block, evidenceDir);
+        if (path) images.push(path);
+        else failed += 1;
       }
     }
-    if (saved.length > 0) parts.push(`[saved ${saved.length} screenshot(s): ${saved.join(", ")}]`);
-    else if (images > 0) parts.push(`[${images} image${images > 1 ? "s" : ""} captured — not saved]`);
-    return parts.join("\n").trim() || "(no output)";
+    const text = parts.join("\n").trim() || "(no output)";
+    // Snapshots persist as evidence too — WITHOUT using the MCP's own
+    // filename param (it returns the file INSTEAD of the tree text, and
+    // the model navigates by that text). The bridge writes the full
+    // accessibility tree it just received into the workspace evidence
+    // dir; the model keeps its inline text and gains a citable file.
+    if (name === "browser_snapshot") {
+      try {
+        const file = `snapshot-${Date.now()}-${evidenceSeq++}.yml`;
+        await mkdir(evidenceDir, { recursive: true });
+        await writeFile(join(evidenceDir, file), text, "utf8");
+        parts.push(`[snapshot saved: qa-evidence/${file}]`);
+      } catch {
+        /* evidence saving never breaks the browser call itself */
+      }
+    }
+    // The MCP's own saves (text-referenced files) — moved into the
+    // workspace evidence dir and reported for the inline preview.
+    for (const rel of await collectReferencedEvidence(text, evidenceDir)) {
+      if (!images.includes(rel)) images.push(rel);
+    }
+    if (images.length > 0) parts.push(`[saved ${images.length} screenshot(s): ${images.join(", ")}]`);
+    else if (failed > 0) parts.push(`[${failed} image(s) captured — could not be saved to disk]`);
+    return { text: parts.join("\n").trim() || "(no output)", images };
   });
 }
