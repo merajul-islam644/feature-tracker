@@ -15,8 +15,10 @@
 // QA state, so developer/viewer see the matrix but can't flip it (the
 // mutations throw for them too — defense in depth).
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
   ListChecks,
   MonitorSmartphone,
   Pencil,
@@ -40,6 +42,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import type { EnvVerificationCheck } from "@/lib/blocks/data";
+import {
+  catalogCheckFor,
+  catalogSectionFor,
+  verificationChecks,
+} from "@/data/issueTrackerConstants";
+import type { VerificationCheckId } from "@/types/issue-tracker";
 
 export type VerificationDevice = "desktop" | "mobile" | "tablet";
 
@@ -75,6 +83,19 @@ interface Props {
   onDeleteCustom: (row: EnvVerificationCheck) => void;
 }
 
+// One builtin row merged with its CURRENT catalog metadata. Stored rows keep
+// the label/description they were seeded with — the catalog moves on
+// (renames, richer descriptions, strategies), so the matrix merges this on
+// display and the stored row stays the source of truth for `enabled` only.
+interface MergedBuiltinCheck {
+  row: EnvVerificationCheck;
+  label: string;
+  description: string;
+  verifies?: string;
+  section: "recommended" | "advanced" | "conditional";
+  order: number;
+}
+
 export function VerificationScope({
   checks,
   readOnly = false,
@@ -87,13 +108,35 @@ export function VerificationScope({
   onUpdateCustom,
   onDeleteCustom,
 }: Props) {
-  const builtinRecommended = checks.filter(
-    (c) => c.source === "builtin" && c.recommended,
-  );
-  const builtinOptional = checks.filter(
-    (c) => c.source === "builtin" && !c.recommended,
+  // Catalog order = menu order, deterministic regardless of when the env's
+  // rows were seeded.
+  const catalogOrder = useMemo(
+    () => new Map(verificationChecks.map((c, i) => [c.id, i])),
+    [],
   );
   const customRows = checks.filter((c) => c.source === "custom");
+  const mergedBuiltins = useMemo<MergedBuiltinCheck[]>(() => {
+    return checks
+      .filter((c) => c.source === "builtin")
+      .map((row) => {
+        const known = catalogCheckFor(row.checkId);
+        return {
+          row,
+          label: known?.label ?? row.label,
+          description: known?.description ?? row.description,
+          verifies: known?.verifies,
+          section: catalogSectionFor(row.checkId, row.recommended),
+          order: catalogOrder.get(row.checkId as VerificationCheckId) ?? 999,
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+  }, [checks, catalogOrder]);
+
+  const groups = {
+    recommended: mergedBuiltins.filter((m) => m.section === "recommended"),
+    advanced: mergedBuiltins.filter((m) => m.section === "advanced"),
+    conditional: mergedBuiltins.filter((m) => m.section === "conditional"),
+  };
 
   const selected = new Set(
     checks.filter((c) => c.enabled).map((c) => c.checkId),
@@ -160,16 +203,25 @@ export function VerificationScope({
         </div>
         <ScopeGroup
           title="Recommended"
-          description="Suggested checks — check the ones you want the AI to run."
-          checks={builtinRecommended}
+          description="Core coverage — check the ones you want the AI to run."
+          entries={groups.recommended}
+          selected={selected}
+          readOnly={readOnly}
+          onToggle={onToggle}
+          defaultOpen
+        />
+        <ScopeGroup
+          title="Advanced"
+          description="Deeper QA passes — planning, boundaries, persistence, API, RBAC, security, resilience."
+          entries={groups.advanced}
           selected={selected}
           readOnly={readOnly}
           onToggle={onToggle}
         />
         <ScopeGroup
-          title="Optional"
-          description="Pick additional checks for this run."
-          checks={builtinOptional}
+          title="Conditional"
+          description="Feature-dependent scopes — a run classifies each NOT APPLICABLE (with reason) when the app lacks the feature."
+          entries={groups.conditional}
           selected={selected}
           readOnly={readOnly}
           onToggle={onToggle}
@@ -197,64 +249,99 @@ export function VerificationScope({
 interface GroupProps {
   title: string;
   description: string;
-  checks: EnvVerificationCheck[];
+  entries: MergedBuiltinCheck[];
   selected: Set<string>;
   readOnly: boolean;
   onToggle: (id: string) => void;
+  /** Open on first render — Recommended stays expanded; Advanced and
+   *  Conditional start collapsed so 30 scopes don't drown the page. */
+  defaultOpen?: boolean;
 }
 
 function ScopeGroup({
   title,
   description,
-  checks,
+  entries,
   selected,
   readOnly,
   onToggle,
+  defaultOpen = false,
 }: GroupProps) {
-  if (checks.length === 0) return null;
+  // Collapsed-by-default groups keep the matrix scannable; the state is
+  // per-session view state, not user data — no persistence.
+  const [open, setOpen] = useState(defaultOpen);
+  if (entries.length === 0) return null;
+  const selectedCount = entries.filter((e) => selected.has(e.row.checkId)).length;
   return (
     <div className="space-y-2">
-      <div className="flex items-baseline justify-between">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 rounded-md px-1 py-0.5 text-left hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        aria-expanded={open}
+      >
+        <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
           {title}
-        </p>
-        <Badge variant="muted">{checks.length}</Badge>
-      </div>
-      <p className="text-xs text-muted-foreground">{description}</p>
-      <ul className="space-y-2">
-        {checks.map((c) => {
-          const isOn = selected.has(c.checkId);
-          return (
-            <li
-              key={c.id}
-              className="flex items-start gap-3 rounded-md border border-border bg-card p-3"
-            >
-              <Checkbox
-                id={`scope-${c.id}`}
-                checked={isOn}
-                onCheckedChange={() => onToggle(c.checkId)}
-                disabled={readOnly}
-                className="mt-0.5"
-              />
-              <Label
-                htmlFor={`scope-${c.id}`}
-                className={
-                  readOnly
-                    ? "flex-1 cursor-default opacity-80"
-                    : "flex-1 cursor-pointer"
-                }
-              >
-                <span className="block text-sm font-medium text-foreground">{c.label}</span>
-                {c.description && (
-                  <span className="mt-0.5 block text-xs text-muted-foreground">
-                    {c.description}
-                  </span>
-                )}
-              </Label>
-            </li>
-          );
-        })}
-      </ul>
+        </span>
+        <span className="flex items-center gap-1.5">
+          {selectedCount > 0 && (
+            <Badge variant="muted" className="text-[10px]">
+              {selectedCount} on
+            </Badge>
+          )}
+          <Badge variant="muted">{entries.length}</Badge>
+        </span>
+      </button>
+      {open && (
+        <>
+          <p className="text-xs text-muted-foreground">{description}</p>
+          <ul className="space-y-2">
+            {entries.map((entry) => {
+              const c = entry.row;
+              const isOn = selected.has(c.checkId);
+              return (
+                <li
+                  key={c.id}
+                  className="flex items-start gap-3 rounded-md border border-border bg-card p-3"
+                >
+                  <Checkbox
+                    id={`scope-${c.id}`}
+                    checked={isOn}
+                    onCheckedChange={() => onToggle(c.checkId)}
+                    disabled={readOnly}
+                    className="mt-0.5"
+                  />
+                  <Label
+                    htmlFor={`scope-${c.id}`}
+                    className={
+                      readOnly
+                        ? "flex-1 cursor-default opacity-80"
+                        : "flex-1 cursor-pointer"
+                    }
+                  >
+                    <span className="block text-sm font-medium text-foreground">{entry.label}</span>
+                    {entry.description && (
+                      <span className="mt-0.5 block text-xs text-muted-foreground">
+                        {entry.description}
+                      </span>
+                    )}
+                    {entry.verifies && (
+                      <span className="mt-1 block text-xs text-muted-foreground/80">
+                        Verifies: {entry.verifies}
+                      </span>
+                    )}
+                  </Label>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
     </div>
   );
 }

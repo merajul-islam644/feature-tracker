@@ -64,6 +64,8 @@ export type RunKind = "verification" | "playwright";
 // ────────────────────────────────────────────────────────────────────────────
 
 export type VerificationCheckId =
+  // Original catalog (schema v2.1 seeds — ids MUST stay stable: stored
+  // blx_VerificationChecks rows key off these strings).
   | "page_load"
   | "navigation"
   | "buttons"
@@ -74,13 +76,54 @@ export type VerificationCheckId =
   | "authentication"
   | "accessibility"
   | "performance"
-  | "all_functionality";
+  | "all_functionality"
+  // Core QA scopes (2026-12 catalog expansion).
+  | "test_planning"
+  | "boundary_edge"
+  | "state_transition"
+  | "data_persistence"
+  | "api_contract"
+  | "authorization_rbac"
+  // Advanced QA scopes.
+  | "security"
+  | "error_recovery"
+  | "concurrency"
+  | "integration"
+  | "session_token"
+  | "responsive"
+  | "cross_browser"
+  // Conditional scopes — only meaningful when the app has the feature;
+  // otherwise the run classifies them NOT APPLICABLE instead of inventing
+  // tests.
+  | "file_upload"
+  | "websocket"
+  | "background_jobs"
+  | "scheduled_tasks"
+  | "localization"
+  | "browser_storage";
+
+/** UI grouping for the catalog. Existing 11 stay "recommended"; the 2026-12
+ *  expansion lands under "advanced"; feature-dependent scopes are
+ *  "conditional" (NOT APPLICABLE classification at run time when the app
+ *  lacks the feature). */
+export type VerificationCheckSection =
+  | "recommended"
+  | "advanced"
+  | "conditional";
 
 export interface VerificationCheck {
   id: VerificationCheckId;
   label: string;
   description: string;
   recommended: boolean; // true = on by default
+  /** UI group; defaults to "recommended" for the original catalog. */
+  section?: VerificationCheckSection;
+  /** One line — what the check verifies, shown in the scope matrix. */
+  verifies?: string;
+  /** Per-check execution strategy handed to the verification agent when
+   *  this scope is selected — what the AI must actually DO, not a label.
+   *  Written as agent instructions. */
+  strategy?: string;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
