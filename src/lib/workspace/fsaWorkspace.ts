@@ -293,6 +293,24 @@ export async function readFsaFile(root: FsDirHandle, path: string): Promise<stri
   }
 }
 
+/** Raw bytes of one IMAGE under the FSA folder (base64 + mime) — the
+ *  FSA twin of the runner's /api/workbench/raw, so the image preview
+ *  works on both transports. Null on missing-file (the same tolerance
+ *  readFsaFile gives text). */
+export async function readFsaImage(root: FsDirHandle, path: string): Promise<{ mime: string; content: string } | null> {
+  try {
+    const file = await (await fileFor(root, path)).getFile();
+    const buffer = await file.arrayBuffer();
+    let binary = "";
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+    return { mime: file.type || "image/png", content: btoa(binary) };
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
 /** Write one file, creating missing parents (mkdir -p parity). */
 export async function writeFsaFile(root: FsDirHandle, path: string, content: string): Promise<void> {
   const segments = path.split("/").filter(Boolean);
@@ -445,6 +463,9 @@ export async function searchFsaWorkspace(root: FsDirHandle, query: string): Prom
 export type WorkspaceIo = {
   listTree(opts: { root: string }): Promise<{ tree: FolderNode[]; exists: boolean }>;
   readUserFile(opts: { root: string; path: string }): Promise<string | null>;
+  /** Raw bytes of one IMAGE (base64 + mime), or null when missing — the
+   *  image preview's data source on both transports. */
+  readImage(opts: { root: string; path: string }): Promise<{ mime: string; content: string } | null>;
   writeUserFile(opts: { root: string; path: string; content: string }): Promise<void>;
   deleteUserPath(opts: { root: string; path: string }): Promise<void>;
   renameUserPath(opts: { root: string; oldPath: string; newPath: string }): Promise<void>;
@@ -457,6 +478,7 @@ export function createWorkspaceIo(fsa: FsDirHandle | null): WorkspaceIo {
   return {
     listTree: () => listFsaTree(fsa),
     readUserFile: (opts) => readFsaFile(fsa, opts.path),
+    readImage: (opts) => readFsaImage(fsa, opts.path),
     writeUserFile: (opts) => writeFsaFile(fsa, opts.path, opts.content),
     deleteUserPath: (opts) => deleteFsaPath(fsa, opts.path),
     renameUserPath: (opts) => renameFsaPath(fsa, opts.oldPath, opts.newPath),

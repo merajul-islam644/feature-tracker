@@ -62,6 +62,20 @@ export function isBinaryPath(path: string): boolean {
   return BINARY_EXTENSIONS.has(ext);
 }
 
+/** Image files the workbench can PREVIEW (the explorer shows them and
+ *  the editor renders an image view instead of text). They are exempt
+ *  from the binary skip: the AI's qa-evidence/ screenshots must be
+ *  visible in the folder they were saved to, and a web project's own
+ *  assets deserve the same. Non-image binaries (fonts, videos,
+ *  archives, executables) stay skipped — no meaningful preview exists. */
+const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif"]);
+export function isImagePath(path: string): boolean {
+  const lastDot = path.lastIndexOf(".");
+  const lastSlash = path.lastIndexOf("/");
+  if (lastDot <= lastSlash) return false;
+  return IMAGE_EXTENSIONS.has(path.slice(lastDot + 1).toLowerCase());
+}
+
 /** Why a path must not enter the workspace. Shared by every importer that
  * enumerates a tree (folder picker, GitHub pull) instead of reading local
  * files, so folder import and remote pull filter identically. */
@@ -69,7 +83,7 @@ export type PathSkipReason = "dir" | "binary" | "secret";
 export function pathSkipReason(path: string): PathSkipReason | null {
   const segments = path.split("/");
   if (segments.some((segment) => SKIP_DIR_NAMES.has(segment))) return "dir";
-  if (isBinaryPath(path)) return "binary";
+  if (isBinaryPath(path) && !isImagePath(path)) return "binary";
   if (isSecretPath(path)) return "secret";
   return null;
 }

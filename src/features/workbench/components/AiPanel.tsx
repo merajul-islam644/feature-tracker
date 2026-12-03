@@ -40,9 +40,13 @@ import {
   Square,
   Download,
   FilePlus2,
+  FileText,
   History,
+  ImageOff,
+  ImageIcon,
   MessageSquarePlus,
   MoreHorizontal,
+  Network,
   Paperclip,
   Play,
   Plus,
@@ -51,6 +55,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Terminal,
   Wrench,
   X,
   Zap,
@@ -151,6 +156,194 @@ const skeletonRowsOf = function <T extends { title: string; order?: string }>(ca
 
 function copyText(text: string): void {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
+}
+
+/** Copy an inline screenshot's bytes to the clipboard. A refusing
+ *  clipboard (unsupported mime / permission) falls back to copying the
+ *  path text — the copy action never silently no-ops. */
+async function copyImageDataUrl(dataUrl: string, fallbackPath: string): Promise<void> {
+  try {
+    const blob = await (await fetch(dataUrl)).blob();
+    if (!/png|jpeg|webp/i.test(blob.type)) throw new Error("clipboard refuses this mime");
+    await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+  } catch {
+    copyText(fallbackPath);
+  }
+}
+
+/** Collapsible browser read-out (page snapshot / console / network) —
+ *  the AI's live view of the page, one click from the chat. Shared by
+ *  all three roles; the copy button inside the summary must not toggle
+ *  the collapsible, so its click is swallowed. */
+function CollapsibleBrowserLog({
+  icon,
+  label,
+  text,
+}: {
+  icon: ReactNode;
+  label: string;
+  text: string;
+}) {
+  return (
+    <details className="wb-ai-snapshot">
+      <summary>
+        {icon} {label}
+        <button
+          aria-label={`Copy ${label.toLowerCase()}`}
+          className="wb-icon-btn wb-ai-copy-inline"
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            copyText(text);
+          }}
+          title="Copy"
+          type="button"
+        >
+          <Copy size={12} />
+        </button>
+      </summary>
+      <pre className="wb-ai-snapshot-text">{text}</pre>
+    </details>
+  );
+}
+
+/** Inline screenshot bubble. A browser tool saved a capture under the
+ *  open workspace (qa-evidence/<file>.png); this fetches its bytes
+ *  through the runner's raw-image route and renders them as a data URL.
+ *  Failure paths all degrade to readable text — the path alone, never a
+ *  broken <img> or a dead bubble: runner down, file deleted between
+ *  capture and render, or no root recorded (a legacy entry). The
+ *  module-level cache keeps the streaming re-renders (every delta
+ *  re-renders the list) from re-fetching the same file — bounded, so a
+ *  hundred-screenshot QA run cannot balloon memory. */
+const IMAGE_CACHE_LIMIT = 40;
+const imageDataUrlCache = new Map<string, string>();
+
+function cacheImageDataUrl(key: string, url: string): void {
+  if (imageDataUrlCache.has(key)) imageDataUrlCache.delete(key);
+  imageDataUrlCache.set(key, url);
+  while (imageDataUrlCache.size > IMAGE_CACHE_LIMIT) {
+    const oldest = imageDataUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    imageDataUrlCache.delete(oldest);
+  }
+}
+
+function ChatImage({
+  entry,
+  fallbackRoot,
+}: {
+  entry: { text: string; root?: string };
+  fallbackRoot?: string;
+}) {
+  const key = `${entry.root ?? fallbackRoot ?? ""}::${entry.text}`;
+  const [state, setState] = useState<{ url?: string; failed?: boolean }>(() =>
+    imageDataUrlCache.has(key) ? { url: imageDataUrlCache.get(key) } : {},
+  );
+  useEffect(() => {
+    if (state.url || state.failed) return;
+    const root = entry.root ?? fallbackRoot;
+    if (!root) {
+      setState({ failed: true });
+      return;
+    }
+    let cancelled = false;
+    localFolder
+      .readRawImage({ root, path: entry.text })
+      .then((raw) => {
+        if (cancelled) return;
+        if (!raw) {
+          setState({ failed: true });
+          return;
+        }
+        const url = `data:${raw.mime};base64,${raw.content}`;
+        cacheImageDataUrl(key, url);
+        setState({ url });
+      })
+      .catch(() => {
+        if (!cancelled) setState({ failed: true });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [key, state.url, state.failed, entry.root, entry.text, fallbackRoot]);
+
+  const openFull = (): void => {
+    if (!state.url) return;
+    try {
+      const [meta, b64] = state.url.split(",");
+      const mime = /:(.*?);/.exec(meta)?.[1] ?? "image/png";
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      window.open(blobUrl, "_blank");
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } catch {
+      /* opening the full size is a nicety — never a crash */
+    }
+  };
+
+  if (state.failed) {
+    return (
+      <p className="wb-ai-activity">
+        <ImageOff size={11} aria-hidden="true" /> Screenshot unavailable — {entry.text}
+      </p>
+    );
+  }
+  if (!state.url) {
+    return (
+      <p className="wb-ai-activity muted">
+        <ImageIcon size={11} aria-hidden="true" /> Loading screenshot — {entry.text}
+      </p>
+    );
+  }
+  return (
+    <figure className="wb-ai-shot">
+      <button
+        aria-label="Open screenshot full size"
+        className="wb-ai-shot-open"
+        onClick={openFull}
+        title="Open full size"
+        type="button"
+      >
+        <img
+          alt={`Screenshot ${entry.text}`}
+          loading="lazy"
+          onLoad={(event) => {
+            // The bytes just landed — the shot must be visible the moment
+            // it renders, not a "Loading…" stub swapped for something
+            // below the fold. Only when the user is reading near the
+            // bottom: someone scrolled up mid-run keeps their place.
+            const list = document.querySelector<HTMLElement>(".wb-ai-messages");
+            const figure = (event.currentTarget as HTMLElement).closest("figure");
+            const listBox = list?.getBoundingClientRect();
+            const figureBox = figure?.getBoundingClientRect();
+            if (!list || !figure || !listBox || !figureBox) return;
+            const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 160;
+            if (!nearBottom || figureBox.top < listBox.bottom) return;
+            figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          }}
+          src={state.url}
+        />
+      </button>
+      <figcaption className="wb-ai-shot-path">
+        <span>{entry.text}</span>
+        <button
+          aria-label="Copy screenshot"
+          className="wb-icon-btn wb-ai-copy-inline"
+          onClick={() => {
+            // Narrowing doesn't reach this closure — re-check the url.
+            if (state.url) void copyImageDataUrl(state.url, entry.text);
+          }}
+          title="Copy image"
+          type="button"
+        >
+          <Copy size={12} />
+        </button>
+      </figcaption>
+    </figure>
+  );
 }
 
 function formatChatTime(ts: number): string {
@@ -336,7 +529,7 @@ function renderInline(text: string): ReactNode[] {
   return out;
 }
 
-export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, onProposeEdit, onApplyEdit, onExec, onOpenFile, onClose, proposals, onAcceptAll, onRejectAll, onReview, reviewing }: {
+export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, onProposeEdit, onApplyEdit, onExec, onOpenFile, onEvidenceSaved, onClose, proposals, onAcceptAll, onRejectAll, onReview, reviewing }: {
   /** Project id — sessions persist keyed by it. */
   projectId: string;
   /** Absolute workspace root (null = no folder open). */
@@ -359,6 +552,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     truncated: boolean;
   }>;
   onOpenFile: (path: string) => Promise<void>;
+  /** Files just landed on disk behind the app's back (the AI's
+   *  qa-evidence/ screenshots) — the Explorer re-lists so they show. */
+  onEvidenceSaved: () => void;
   onClose: () => void;
   /** The AI-proposed file changes awaiting review. */
   proposals: AiProposal[];
@@ -906,9 +1102,17 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     return () => window.clearInterval(timer);
   }, [busy]);
 
+  // Stick-to-bottom: follow new content (tool lines, text deltas,
+  // screenshots) only while the user is ALREADY at the bottom. A manual
+  // scroll-up (reading an earlier answer mid-run) is never yanked back —
+  // the old always-jump behavior fought the reader and still missed the
+  // moment that matters: an image bubble loading grows the list AFTER
+  // the entry landed, which could leave the shot below the fold.
+  const stickToBottomRef = useRef(true);
   useEffect(() => {
     const list = listRef.current;
-    if (list) list.scrollTop = list.scrollHeight;
+    if (!list || !stickToBottomRef.current) return;
+    list.scrollTop = list.scrollHeight;
   }, [entries, busy]);
 
   function selection(): string {
@@ -1008,8 +1212,12 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
 
   function exportSession(): void {
     const lines = entries
-      .filter((entry) => entry.role !== "activity")
-      .map((entry) => `## ${entry.role === "user" ? "You" : "AI"}\n\n${entry.text}`)
+      .filter((entry) => !["activity", "snapshot", "console", "network"].includes(entry.role))
+      .map((entry) =>
+        entry.role === "image"
+          ? `## Screenshot\n\n${entry.text}`
+          : `## ${entry.role === "user" ? "You" : "AI"}\n\n${entry.text}`,
+      )
       .join("\n\n");
     const blob = new Blob([`# Workspace AI chat\n\n${lines}\n`], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
@@ -1022,8 +1230,12 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
 
   function copyConversation(): void {
     const lines = entries
-      .filter((entry) => entry.role !== "activity")
-      .map((entry) => `${entry.role === "user" ? "You" : "AI"}: ${entry.text}`)
+      .filter((entry) => !["activity", "snapshot", "console", "network"].includes(entry.role))
+      .map((entry) =>
+        entry.role === "image"
+          ? `Screenshot: ${entry.text}`
+          : `${entry.role === "user" ? "You" : "AI"}: ${entry.text}`,
+      )
       .join("\n\n");
     void navigator.clipboard?.writeText(lines).catch(() => undefined);
   }
@@ -1783,6 +1995,33 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             setCurrentStep(line);
             push({ role: "activity", text: line });
           },
+          onScreenshots: (paths) => {
+            // Each saved capture becomes its own inline bubble, the
+            // moment it lands — the user SEES the evidence instead of
+            // reading a bare path nobody could open before. The entry
+            // snapshots the root: a session restored after the folder
+            // changed still resolves its images.
+            for (const path of paths) {
+              push({ role: "image", text: path, root: root || undefined, ts: Date.now() });
+            }
+            // The files landed on disk behind the Explorer's back —
+            // re-list the workspace so qa-evidence/ appears in the tree.
+            onEvidenceSaved();
+          },
+          onSnapshot: (text) => {
+            // The AI's page view, live. Clipped — a full accessibility
+            // tree can reach tens of KB, and this persists to sessions.
+            // The runner also saves the full tree as qa-evidence/*.yml,
+            // so the Explorer re-lists like it does for screenshots.
+            push({ role: "snapshot", text: text.slice(0, 8_000) });
+            onEvidenceSaved();
+          },
+          onConsole: (text) => {
+            push({ role: "console", text: text.slice(0, 8_000) });
+          },
+          onNetwork: (text) => {
+            push({ role: "network", text: text.slice(0, 8_000) });
+          },
           signal: controller.signal,
           streaming: true,
           onTextDelta: appendDelta,
@@ -2338,7 +2577,15 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             ))}
           </div>
         ) : null}
-        <div className="wb-ai-messages" ref={listRef}>
+        <div
+          className="wb-ai-messages"
+          onScroll={() => {
+            const list = listRef.current;
+            if (!list) return;
+            stickToBottomRef.current = list.scrollHeight - list.scrollTop - list.clientHeight < 120;
+          }}
+          ref={listRef}
+        >
         {isFreshChat ? (
           <div className="wb-ai-welcome">
             <Sparkles aria-hidden="true" className="wb-ai-welcome-icon" size={24} />
@@ -2365,6 +2612,32 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             <p className="wb-ai-activity" key={index}>
               <Wrench size={11} aria-hidden="true" /> {entry.text}
             </p>
+          ) : entry.role === "snapshot" ? (
+            // Collapsible page snapshot — the AI's view of the page,
+            // collapsed by default (the YAML is long), one click to see
+            // exactly what the model was looking at when it navigated.
+            <CollapsibleBrowserLog
+              icon={<FileText size={11} aria-hidden="true" />}
+              key={index}
+              label="Page snapshot"
+              text={entry.text}
+            />
+          ) : entry.role === "console" ? (
+            <CollapsibleBrowserLog
+              icon={<Terminal size={11} aria-hidden="true" />}
+              key={index}
+              label="Console messages"
+              text={entry.text}
+            />
+          ) : entry.role === "network" ? (
+            <CollapsibleBrowserLog
+              icon={<Network size={11} aria-hidden="true" />}
+              key={index}
+              label="Network requests"
+              text={entry.text}
+            />
+          ) : entry.role === "image" ? (
+            <ChatImage entry={entry} fallbackRoot={root ?? undefined} key={index} />
           ) : (
             <div className={`wb-ai-msg ${entry.role}`} key={index}>
               {renderRich(entry.text)}

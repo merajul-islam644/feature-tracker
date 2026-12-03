@@ -212,9 +212,43 @@ export const localFolder = {
     return postJson("/api/devserver/stop", { port });
   },
 
-  /** Forward one Playwright MCP browser tool call (navigate/snapshot/click…). */
-  async playwrightCall(tool: string, args: Record<string, unknown>): Promise<{ tool: string; result: string }> {
-    return postJson("/playwright/call", { tool, arguments: args }, AbortSignal.timeout(90_000));
+  /** Forward one Playwright MCP browser tool call (navigate/snapshot/click…).
+   *  `root` (the open workspace) rides along so the runner saves returned
+   *  screenshots inside the user's folder (<root>/qa-evidence/) — without
+   *  it evidence lands in the runner's own CWD, a directory nobody opens. */
+  async playwrightCall(
+    tool: string,
+    args: Record<string, unknown>,
+    opts?: { root?: string },
+  ): Promise<{ tool: string; result: string; images?: string[] }> {
+    return postJson(
+      "/playwright/call",
+      { tool, arguments: args, ...(opts?.root ? { root: opts.root } : {}) },
+      AbortSignal.timeout(90_000),
+    );
+  },
+
+  /** Raw bytes of one IMAGE under the workspace (base64 + mime) — the
+   *  inline screenshot previews in the chat panel. Null on 404: a saved
+   *  screenshot can be deleted/moved between capture and render, and a
+   *  vanished image renders as its path text, never a broken UI. */
+  async readRawImage(opts: { root: string; path: string }): Promise<{ mime: string; content: string } | null> {
+    try {
+      return await postJson<{ mime: string; content: string }>("/api/workbench/raw", {
+        root: opts.root,
+        path: opts.path,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("not found") || message.includes("(404)")) return null;
+      throw error;
+    }
+  },
+
+  /** WorkspaceIo seam name for the same read — the editor's image
+   *  preview and the chat panel share one transport surface. */
+  readImage(opts: { root: string; path: string }): Promise<{ mime: string; content: string } | null> {
+    return this.readRawImage(opts);
   },
 
   /** Playwright MCP connection status (for the /mcp slash command). */
