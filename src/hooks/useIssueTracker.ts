@@ -26,6 +26,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { matchPath, useLocation } from "react-router-dom";
 import { issueTrackerApi } from "@/services/issueTrackerApi";
 import {
+  useDeleteSecretVault,
+  useSaveSecretVault,
+} from "@/lib/blocks/hooks";
+import {
   idleRun,
   verificationChecks,
 } from "@/data/issueTrackerConstants";
@@ -487,6 +491,8 @@ export function useIssueTracker() {
   const createSecret = useCreateSecret();
   const removeSecret = useDeleteSecret();
   const updateSecret = useUpdateSecret();
+  const saveSecretVault = useSaveSecretVault();
+  const deleteSecretVault = useDeleteSecretVault();
   const createIssue = useCreateIssue();
   const changeIssueStatus = useUpdateIssueStatus();
   // Per-env verification-check row mutation (schema v2.1) — drives the
@@ -720,9 +726,11 @@ export function useIssueTracker() {
   );
 
   // ──────────────────────────────────────────────────────────────────────────
-  //  Secrets — the *real* password never reaches the form state's parent.
-  //  The form keeps it locally while open; `useCreateSecret` strips it
-  //  before persisting, and the API returns only a masked display value.
+  //  Secrets — the *real* password never reaches the form state's parent
+  //  or the Secret row itself. `useCreateSecret` stores only the masked
+  //  display value; addSecret mirrors the plaintext into the RLS-locked
+  //  SecretVault collection below, so the Workbench AI can resolve it
+  //  just-in-time for verification logins (lattice_use_secret).
   // ──────────────────────────────────────────────────────────────────────────
 
   const addSecret = useCallback(
@@ -748,40 +756,32 @@ export function useIssueTracker() {
           envSlug: activeEnv.envSlug,
           name: payload.name,
           email: payload.email,
-          // Mask before persisting — the cloud only ever stores the
-          // display string during the frontend phase (see spec 12.3).
+          // Mask before persisting — the Secret row stores only the
+          // display string; the plaintext mirrors into the vault below.
           // Keep the masking consistent with `issueTrackerApi`'s original
           // mock so a row created via either path renders identically.
           passwordMasked: "•".repeat(
             Math.min(10, Math.max(6, payload.password.length)),
           ),
         });
-        // Push the real password to the MCP server's encrypted store
-        // (AES-256-GCM at rest). We use the Blocks Data ItemId as the
-        // explicit id so VerificationTarget.credentialId stays aligned
-        // with what the verification agent looks up by at verify-time.
-        // This is best-effort: if the MCP server is down we still keep
-        // the Blocks Data row so the UI doesn't break; the user can
-        // re-create the secret later and it'll upsert.
+        // Mirror the real password into the RLS-locked SecretVault
+        // collection — the one place the plaintext lives (the Secret row
+        // keeps only the masked display string; the vault row is gated
+        // server-side to CreatedBy = the creating user). Best-effort: if
+        // the vault write fails (schema undeployed, offline) we keep the
+        // Secret row so the UI doesn't break; re-creating the secret
+        // later upserts the vault row. Until then lattice_use_secret
+        // reports the credential as not stored instead of guessing.
         try {
-          const res = await fetch("/api/secrets", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: created.id,
-              name: payload.name.trim(),
-              email: payload.email.trim(),
-              password: payload.password,
-            }),
+          await saveSecretVault.mutateAsync({
+            secretId: created.id,
+            password: payload.password,
+            projectId: activeEnv.projectId,
+            envSlug: activeEnv.envSlug,
           });
-          if (!res.ok) {
-            console.warn(
-              `MCP /api/secrets returned ${res.status}; credential will not be usable for verification.`,
-            );
-          }
         } catch (err) {
           console.warn(
-            "Failed to push secret to MCP server (is it running on :8787?):",
+            "SecretVault write failed; the credential is saved but not AI-usable until the secret is re-created:",
             err,
           );
         }
@@ -874,12 +874,22 @@ export function useIssueTracker() {
     async (id: string) => {
       try {
         await removeSecret.mutateAsync(id);
+        // The cloud Secret row is gone — the vault row must not outlive
+        // it. Best-effort: a missed delete only leaves an orphan no
+        // consumer can reach (lattice_use_secret resolves against the
+        // LIVE Secret rows first, so an orphan vault row is dead weight,
+        // not a leak — RLS still gates it).
+        try {
+          await deleteSecretVault.mutateAsync(id);
+        } catch (err) {
+          console.warn("SecretVault cleanup failed; orphan vault row left:", err);
+        }
         toast.success("Credential removed.");
       } catch {
         toast.error("Unable to remove credential.");
       }
     },
-    [removeSecret, toast],
+    [removeSecret, deleteSecretVault, toast],
   );
 
   // Edit the credential's name + email (password is intentionally not

@@ -156,8 +156,9 @@ export interface VerificationTarget {
 
 // ────────────────────────────────────────────────────────────────────────────
 //  Secret — credential the AI Agent can use to log into a target
-//  Password is *never* persisted to localStorage in the frontend phase — see
-//  section 12.3 of the spec. Kept in-memory only.
+//  The UI stores only the masked display value; the real password mirrors
+//  into the RLS-locked SecretVault collection (owner-only reads) — never
+//  into localStorage or the Secret row itself.
 // ────────────────────────────────────────────────────────────────────────────
 
 export interface Secret {
@@ -173,8 +174,9 @@ export interface Secret {
   environmentId?: string;
   name: string;
   email: string;
-  // Masked display string only. The real value lives in component state for
-  // the current session and is dropped on unmount / refresh.
+  // Masked display string only — what the Secrets list renders. The real
+  // value mirrors into the RLS-locked SecretVault collection at creation
+  // (owner-only reads); the page itself never receives it.
   passwordMasked: string;
   // Same semantics as VerificationTarget.enabled: a disabled secret stays
   // listed but the walker's scope gate skips it (and any binding it holds).

@@ -38,6 +38,7 @@ import {
   verificationChecksCollection,
   issuesCollection,
   secretsCollection,
+  secretVaultsCollection,
   flowCommentsCollection,
   notificationsCollection,
   testCasesCollection,
@@ -91,6 +92,7 @@ import {
   type CloudProject,
   type CloudSecret,
   type CloudSecretBinding,
+  type CloudSecretVault,
   type CloudTestCase,
   type CloudUserAiConfig,
   type CloudAiSession,
@@ -5784,15 +5786,15 @@ export function useIssueTrackerTargets(opts?: {
 }
 
 // Read every credential row for the signed-in user, scoped to the
-// active project env. The page never needs the real password —
-// `passwordMasked` rides alone on the wire, the form holds the value
-// during the active session and clears on unmount (see the form's
-// local-state treatment + spec section 12.3).
+// active project env. The page only ever renders `passwordMasked` —
+// the masked display string rides alone on this fetch. The REAL value
+// lives in the sibling SecretVault collection (owner-only RLS) and is
+// read back only by `fetchSecretVaultPassword` for the Workbench AI's
+// `lattice_use_secret` tool — never by this page path.
 // One-shot twin of `useIssueTrackerSecrets`' queryFn (same shape as
 // `fetchVerificationTargets` above): the Workbench AI's
-// `lattice_read_secrets` tool calls this. Passwords are masked on the
-// wire by design — the real values never leave the cloud, so the AI
-// only ever sees the same display rows the Secrets page renders.
+// `lattice_read_secrets` tool calls this, so the AI sees the same
+// display rows the Secrets page renders.
 export async function fetchSecrets(
   userId: string,
   projectId: string,
@@ -6111,9 +6113,10 @@ export function useUpdateVerificationTarget(): UseMutationResult<
   });
 }
 
-// Add a credential row. Password is masked client-side before it leaves
-// the form — the cloud only ever stores the masked display string during
-// the frontend phase (see spec section 12.3).
+// Add a credential row. The cloud Secret row stores only the masked
+// display string; the real password mirrors into the RLS-locked
+// SecretVault collection (see `useSaveSecretVault`), which `addSecret`
+// does best-effort right after this mutation succeeds.
 export function useCreateSecret(): UseMutationResult<
   Secret,
   Error,
@@ -6186,14 +6189,15 @@ export function useDeleteSecret(): UseMutationResult<void, Error, string> {
 // schema marks `name`, `email`, `passwordMasked`, `enabled`, `projectId`,
 // and `envSlug` as `requiredOn: 3`, so every PATCH must echo all six back
 // — the gateway rejects a partial update that drops any of them. The
-// password is intentionally NOT editable from this hook — per spec
-// section 12.3 the real password never reaches the cloud during the
-// frontend phase, only the masked display string. If a credential's
-// password needs to change, the user must delete the row and add a fresh
-// one (same flow that exists today). We therefore read the existing row
-// and echo `passwordMasked` back untouched, letting `name`, `email`, and
-// `enabled` be overridden by the patch. `projectId` and `envSlug` are
-// immutable per row — the row's own values are the source of truth.
+// password is intentionally NOT editable from this hook — the Secret row
+// has no plaintext to echo, and the vault mirror is keyed by secretId
+// (re-keyed only by delete + re-add). If a credential's password needs to
+// change, the user deletes the row and adds a fresh one; the re-add
+// stores the new value into the vault (see `useSaveSecretVault`). We
+// therefore read the existing row here and echo `passwordMasked` back
+// untouched, letting `name`, `email`, and `enabled` be overridden by the
+// patch. `projectId` and `envSlug` are immutable per row — the row's own
+// values are the source of truth.
 export function useUpdateSecret(): UseMutationResult<
   Secret,
   Error,
@@ -6247,6 +6251,146 @@ export function useUpdateSecret(): UseMutationResult<
       });
     },
   });
+}
+
+// --- Secret vault (RLS-locked real-password rows) ---------------------------
+//
+// One vault row per Secret row: the Secret carries `passwordMasked` for the
+// UI, the vault carries the REAL password, and the gateway's OwnerOnly rules
+// (CreatedBy = userId, Custom access level on every operation) mean only the
+// creating user's own session can ever read it back. Consumers:
+//   * `useIssueTracker.addSecret` upserts the row at credential creation
+//     (best-effort — a failed vault write leaves the secret visible but the
+//     AI reports it as not stored instead of guessing).
+//   * `useIssueTracker.deleteSecret` removes it alongside the cloud delete.
+//   * `fetchSecretVaultPassword` (one-shot) backs the Workbench AI's
+//     `lattice_use_secret` tool — fetched just-in-time, never cached,
+//     never listed.
+export function useSaveSecretVault(): UseMutationResult<
+  { secretId: string; stored: boolean },
+  Error,
+  {
+    secretId: string;
+    password: string;
+    projectId: string;
+    envSlug: string;
+  }
+> {
+  const { currentUser } = useAuth();
+  const userId = currentUser?.id ?? "";
+  return useMutation({
+    mutationFn: async (input) => {
+      if (!userId) {
+        throw new Error("You must be signed in to store a credential.");
+      }
+      const listRaw = await secretVaultsCollection.list({
+        filter: {
+          ...createdByFilter(userId),
+          projectId: input.projectId,
+          envSlug: input.envSlug,
+          secretId: input.secretId,
+        },
+        pageNo: 1,
+        pageSize: 1,
+      });
+      const existing = unwrapPaged<CloudSecretVault>(listRaw).items[0];
+      const fields = {
+        secretId: input.secretId,
+        password: input.password,
+        projectId: input.projectId,
+        envSlug: input.envSlug,
+      };
+      if (existing) {
+        await secretVaultsCollection.update(existing.ItemId, fields);
+      } else {
+        const created = await secretVaultsCollection.create(fields);
+        const itemId = extractInsertedItemId(created, "insertSecretVault");
+        if (!itemId) {
+          throw new Error(
+            "Could not store the credential — no itemId in response.",
+          );
+        }
+      }
+      return { secretId: input.secretId, stored: true };
+    },
+  });
+}
+
+// Vault cleanup on secret deletion — best-effort by the caller. A missed
+// delete only leaves an orphan no consumer can reach: the AI resolves
+// passwords by secretId from the LIVE Secret rows first, so a vault row
+// whose Secret is gone is dead weight, not a leak (RLS still gates it).
+export function useDeleteSecretVault(): UseMutationResult<
+  void,
+  Error,
+  string
+> {
+  const { currentUser } = useAuth();
+  const userId = currentUser?.id ?? "";
+  return useMutation({
+    mutationFn: async (secretId) => {
+      if (!userId) return;
+      const listRaw = await secretVaultsCollection.list({
+        filter: { ...createdByFilter(userId), secretId },
+        pageNo: 1,
+        pageSize: 1,
+      });
+      const existing = unwrapPaged<CloudSecretVault>(listRaw).items[0];
+      if (existing) {
+        await secretVaultsCollection.delete(existing.ItemId);
+      }
+    },
+  });
+}
+
+// One-shot plaintext read for the AI's `lattice_use_secret` tool. Runs
+// under the signed-in user's session, so the gateway's OwnerOnly rule
+// scopes it server-side even before the wire filter does. An empty result
+// means "no vault row" — the secret was created while the vault write
+// failed; the caller surfaces "re-create the secret" instead of guessing.
+// NEVER cached and never listed anywhere: the plaintext exists only along
+// this call's return path, and the AI is prompt-bound to never echo it.
+export async function fetchSecretVaultPassword(
+  userId: string,
+  projectId: string,
+  envSlug: string,
+  secretId: string,
+): Promise<string | null> {
+  const raw = await secretVaultsCollection.list({
+    filter: {
+      ...createdByFilter(userId),
+      projectId,
+      envSlug,
+      secretId,
+    },
+    pageNo: 1,
+    pageSize: 1,
+  });
+  const row = unwrapPaged<CloudSecretVault>(raw).items[0];
+  return row?.password ? row.password : null;
+}
+
+// Which of the env's secrets have a resolvable vault row — backs the
+// `hasStoredPassword` flag on the AI's lattice_read_secrets rows. One-shot
+// like fetchSecretVaultPassword; a down/undeployed vault yields an EMPTY
+// set (the AI then treats every row as not stored, which is the honest
+// read), never a thrown gap.
+export async function fetchStoredSecretIds(
+  userId: string,
+  projectId: string,
+  envSlug: string,
+): Promise<Set<string>> {
+  const raw = await secretVaultsCollection.list({
+    filter: {
+      ...createdByFilter(userId),
+      projectId,
+      envSlug,
+    },
+    pageNo: 1,
+    pageSize: 200,
+  });
+  const rows = unwrapPaged<CloudSecretVault>(raw).items;
+  return new Set(rows.map((r) => r.secretId).filter(Boolean));
 }
 
 // Issue insert + status updates. The status flip is the one hot path

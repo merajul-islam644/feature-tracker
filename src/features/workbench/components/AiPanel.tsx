@@ -59,7 +59,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Feature, Flow, TestCase } from "@/lib/blocks/data";
 import {
   fetchEnvironments,
+  fetchSecretVaultPassword,
   fetchSecrets,
+  fetchStoredSecretIds,
   fetchTestCases,
   fetchUserPreference,
   fetchVerificationChecks,
@@ -1435,17 +1437,25 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                 : undefined,
             // Secret read — the Secrets page's credential display rows,
             // same fresh env-scoped fetch. Passwords ride the wire
-            // MASKED (the real values never leave the cloud), so this
-            // exposes exactly what the page shows — never a usable
-            // credential. Bindings join from the app's local mirror
-            // (the cloud row strips credentialId) so the AI can also
-            // answer "which target is this credential bound to?".
+            // MASKED (display rows only), so this exposes exactly what
+            // the page shows — never a usable credential; that resolves
+            // through `useSecret` just-in-time. `hasStoredPassword`
+            // probes the RLS-locked SecretVault mirror so the AI knows
+            // which rows ARE usable before it tries. Bindings join from
+            // the app's local mirror (the cloud row strips credentialId)
+            // so the AI can also answer "which target is this credential
+            // bound to?".
             readSecrets:
               projectQuery.data && activeEnv
                 ? async () => {
-                    const [secrets, targets] = await Promise.all([
+                    const [secrets, targets, storedIds] = await Promise.all([
                       fetchSecrets(userId, activeEnv.projectId, activeEnv.envSlug),
                       fetchVerificationTargets(userId, activeEnv.projectId, activeEnv.envSlug),
+                      fetchStoredSecretIds(
+                        userId,
+                        activeEnv.projectId,
+                        activeEnv.envSlug,
+                      ),
                     ]);
                     const bindings = readBindings(activeEnv);
                     const targetName = new Map(
@@ -1454,15 +1464,93 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                     return {
                       envSlug: activeEnv.envSlug,
                       secrets: secrets.map((s) => ({
+                        id: s.id,
                         name: s.name,
                         email: s.email,
                         passwordMasked: s.passwordMasked,
                         enabled: s.enabled,
+                        hasStoredPassword: storedIds.has(s.id),
                         boundTargets: (bindings[s.id] ?? []).flatMap((id) => {
                           const name = targetName.get(id);
                           return name ? [name] : [];
                         }),
                       })),
+                    };
+                  }
+                : undefined,
+            // Secret USE — the RLS-locked vault read behind
+            // lattice_use_secret. Resolves the row by id or display name
+            // from the same env-scoped fetch, refuses disabled rows, then
+            // reads the plaintext one-shot (owner-only at the gateway).
+            // The prompt layer (tool description + system rules) binds
+            // the model to fill forms silently and never echo it.
+            useSecret:
+              projectQuery.data && activeEnv
+                ? async (nameOrId: string) => {
+                    const [secrets, targets] = await Promise.all([
+                      fetchSecrets(userId, activeEnv.projectId, activeEnv.envSlug),
+                      fetchVerificationTargets(userId, activeEnv.projectId, activeEnv.envSlug),
+                    ]);
+                    const wanted = nameOrId.trim().toLowerCase();
+                    const row = secrets.find(
+                      (s) =>
+                        s.id === nameOrId.trim() ||
+                        s.name.trim().toLowerCase() === wanted,
+                    );
+                    if (!row) {
+                      return { found: false, reason: "no_row" };
+                    }
+                    if (!row.enabled) {
+                      return {
+                        found: false,
+                        id: row.id,
+                        name: row.name,
+                        reason: "disabled",
+                      };
+                    }
+                    const bindings = readBindings(activeEnv);
+                    const targetName = new Map(
+                      targets.map((t) => [t.id, t.applicationName]),
+                    );
+                    const boundTargets = (bindings[row.id] ?? []).flatMap(
+                      (id) => {
+                        const name = targetName.get(id);
+                        return name ? [name] : [];
+                      },
+                    );
+                    let password: string | null = null;
+                    try {
+                      password = await fetchSecretVaultPassword(
+                        userId,
+                        activeEnv.projectId,
+                        activeEnv.envSlug,
+                        row.id,
+                      );
+                    } catch {
+                      return {
+                        found: false,
+                        id: row.id,
+                        name: row.name,
+                        boundTargets,
+                        reason: "vault_error",
+                      };
+                    }
+                    if (!password) {
+                      return {
+                        found: false,
+                        id: row.id,
+                        name: row.name,
+                        boundTargets,
+                        reason: "not_stored",
+                      };
+                    }
+                    return {
+                      found: true,
+                      id: row.id,
+                      name: row.name,
+                      email: row.email,
+                      password,
+                      boundTargets,
                     };
                   }
                 : undefined,
