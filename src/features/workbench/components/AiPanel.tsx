@@ -1112,7 +1112,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   useEffect(() => {
     const list = listRef.current;
     if (!list || !stickToBottomRef.current) return;
-    list.scrollTop = list.scrollHeight;
+    // "instant" overrides the pane's CSS smooth-scroll — a streaming run
+    // lands deltas many times a second and animating each would lag
+    // behind the content it is trying to follow.
+    list.scrollTo({ top: list.scrollHeight, behavior: "instant" });
   }, [entries, busy]);
 
   function selection(): string {

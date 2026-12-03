@@ -1991,10 +1991,22 @@ body.wb-resizing .wb-sash-arrow { opacity: 0; pointer-events: none; }
   display: flex;
   flex-direction: column;
   gap: 10px;
-  /* Hidden scrollbar — the wheel/touch still scrolls. */
-  scrollbar-width: none;
+  /* Smooth slim scrollbar on the right — a quiet rounded thumb that
+     darkens on hover, never a chunky native bar. */
+  scrollbar-width: thin;
+  scrollbar-color: hsl(var(--border) / 0.7) transparent;
+  scroll-behavior: smooth;
 }
-.wb-ai-messages::-webkit-scrollbar { display: none; }
+.wb-ai-messages::-webkit-scrollbar { width: 8px; }
+.wb-ai-messages::-webkit-scrollbar-track { background: transparent; }
+.wb-ai-messages::-webkit-scrollbar-thumb {
+  background: hsl(var(--border) / 0.7);
+  border-radius: 999px;
+}
+.wb-ai-messages::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--muted-foreground) / 0.55);
+}
+.wb-ai-messages::-webkit-scrollbar-track-piece { background: transparent; }
 .wb-ai-msg { border-radius: 10px; font-size: 12.5px; line-height: 1.6; padding: 8px 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wb-ai-msg.user {
   align-self: flex-end;
