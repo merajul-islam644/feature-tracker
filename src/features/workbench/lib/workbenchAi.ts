@@ -118,6 +118,9 @@ export type WorkbenchAiDeps = {
       steps: string;
       expectedResult: string;
       tags: string[];
+      /** Attached media display name ("" when none) — the listing
+       *  shows it so the model never blind-replaces an attachment. */
+      mediaName: string;
     }[];
   }>;
   /** Create a test case under a flow (status starts "untested"). */
@@ -166,6 +169,17 @@ export type WorkbenchAiDeps = {
     flowName: string;
     title: string;
   }) => Promise<{ title: string; flowName: string }>;
+  /** Attach a workspace image file (e.g. a qa-evidence screenshot) as a
+   *  case's MEDIA — reads the bytes through the workspace seam, uploads
+   *  provider-direct via presign, then PATCHes mediaName + mediaFileId.
+   *  One media per case: a previous attachment is replaced (`replaced`
+   *  says so). Throws with a readable reason on every failure path. */
+  attachCaseMedia?: (input: {
+    featureName: string;
+    flowName: string;
+    title: string;
+    path: string;
+  }) => Promise<{ title: string; flowName: string; mediaName: string; replaced: boolean }>;
   /** Read the host project's Issue Tracker VERIFICATION TARGETS (the
    *  Targets page) — a fresh gateway fetch scoped to the active env.
    *  Undefined when no host project/env has resolved; the tool then
@@ -560,6 +574,21 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
     },
   },
   {
+    name: "lattice_attach_case_media",
+    description:
+      "ATTACH a workspace IMAGE file as the MEDIA of one test case in the HOST Lattice registry — the same attachment the Test Cases sheet's paperclip cell holds, so the picture opens from the row itself instead of living only as a text path. The canonical use: during a verification run a browser tool saved a screenshot (the result names the qa-evidence/<file>.png path) — pass featureName + flowName + the executed case's title + that path. ONE media per case: attaching REPLACES the previous attachment, and lattice_read_cases lists each case's current media (media: <name>) so you never blind-replace. Images only (png/jpg/jpeg/gif/webp/bmp/svg — verification screenshots are png), workspace raw-read caps at 10 MB; video stays a manual sheet upload.",
+    input_schema: {
+      type: "object",
+      properties: {
+        featureName: { type: "string", description: "Parent feature title (exact)" },
+        flowName: { type: "string", description: "Flow title (exact)" },
+        title: { type: "string", description: "Case title (exact)" },
+        path: { type: "string", description: "Workspace-relative image path, e.g. qa-evidence/login-fail-1732.png — exactly as the browser tool reported it" },
+      },
+      required: ["featureName", "flowName", "title", "path"],
+    },
+  },
+  {
     name: "lattice_read_targets",
     description:
       "READ every verification TARGET configured on the HOST Lattice project's Targets page — display name, application URL, enabled state, environment and last verification status, scoped to the current env. No arguments. Use it whenever the user asks which targets/URLs are set, what the Issue Tracker will verify, to pick targets for a browser QA run, or to verify a target add/toggle actually landed. Call this BEFORE ever claiming you cannot see the Targets page — the data comes straight from the same cloud collection the page renders.",
@@ -626,7 +655,7 @@ Rules:
 - CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. Usable Secret-page credentials resolve at RUN-TIME via lattice_use_secret: call it right before the login step, fill the form silently, and NEVER echo the resolved password into chat, reports, code or logs. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
-- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (id, name, email, MASKED password, whether a usable password is stored). lattice_use_secret resolves ONE secret's REAL credentials just-in-time from the RLS-locked vault (pass the display name from lattice_read_secrets): use it right before a verification login on a bound target, fill the form silently, never echo the password anywhere, and if it reports NOT STORED, ask the user to delete + re-add the secret on the Secrets page — never guess. lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
+- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (id, name, email, MASKED password, whether a usable password is stored). lattice_use_secret resolves ONE secret's REAL credentials just-in-time from the RLS-locked vault (pass the display name from lattice_read_secrets): use it right before a verification login on a bound target, fill the form silently, never echo the password anywhere, and if it reports NOT STORED, ask the user to delete + re-add the secret on the Secrets page — never guess. lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools. lattice_attach_case_media uploads a workspace IMAGE (the qa-evidence screenshot a browser tool just saved) onto a registry case as its MEDIA — after an executed case carries a saved capture, attach it so the proof lives on the row itself, not just as a text path; one image per case, attaching replaces, and lattice_read_cases names each case's current media.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
 - Keep answers concise and concrete. Reference files by path and lines when useful.
@@ -672,12 +701,12 @@ PRIOR-WORK CHECK — run it FIRST, before discovery or execution: a new session 
 2. MAP JOURNEYS — for EVERY entry in the discovery inventory (not just the main visible flow): happy path, alternative flows, conditional branches, cancel/exit, backward navigation, retry/recovery, refresh/restart mid-flow, session expiry, multi-tab, different roles, first-time vs returning users. EVERY inventory entry is a door — investigate what lives BEHIND it, not just its face: login is not just a form (invalid credentials → lockout → forgot password → reset → email verification → resend → success → session handling → logout), and every surface likewise carries its error/loading/empty states, redirects, decision points and state transitions.
 3. GENERATE SCENARIOS — feature-SPECIFIC scenarios across: happy path, alternative flow, negative, edge case, worst-case, boundary (min/max/±1), equivalence classes, decision tables, state transitions, error recovery, input validation, API, integration, data integrity, auth/authz, security (injection, auth bypass, information disclosure), concurrency/double-submit, performance smells, accessibility, responsive, regression, exploratory. Generic filler adds nothing — derive each scenario from this feature's actual logic. THINK IN PERSONAS while generating: an experienced QA engineer, a careless end user, a malicious user probing for gaps, a user on poor/flaky network, and the system itself under extreme load — each persona yields scenarios the others miss. NO SILENT EXCLUSIONS: every entry in the discovery inventory maps to at least one documented test case, or to an explicit exclusion in the final report WITH the reason — an inventory entry that reaches neither is a failure of this workflow.
 4. DOCUMENT VIA THE BULK WRITER — ONE lattice_write_cases call with the whole scenario ledger as the cases array: the tool writes ONE registry row per scenario, guaranteed by code — edge cases and worst cases each become their own row, merging is impossible. Include per-case steps, expectedResult, priority and category tag (first tag). The registry has no dedicated columns for the full test-case anatomy, so PACK them into the existing ones: start steps with "Preconditions: …" and "Test data: …" lines whenever the scenario needs setup or specific inputs, end expectedResult with the business rule it verifies ("Rule: …") when one applies, and after execution put the observed result PLUS its evidence path (the saved qa-evidence/<file>.png screenshot, console excerpt or HTTP status) in actualResult. If the user already asked for documentation, include each executed scenario's status + actualResult in the same call; if this is a document-first run, leave statuses unset and update them after execution with lattice_edit_case. ALWAYS lattice_read_cases BEFORE writing: reuse and refresh existing cases instead of duplicating — previous stored results are your REGRESSION BASELINE. Never end a run with undocumented scenarios, and never offer recording as optional — it IS the workflow.
-5. EXECUTE with evidence — browser tools: navigate → snapshot → interact with snapshot refs; read browser_console_messages and network checks on every flow; take a screenshot on every failure AND on every pass of a critical scenario — the runner saves each capture to disk and the result names the path (qa-evidence/<file>.png); reference that path as the case's Evidence Reference. API checks: browser navigation covers GETs; with a folder open, workspace_exec_command + curl covers fuller API tests. Whatever the infrastructure cannot reach (DB internals, true concurrency, load), mark the scenario BLOCKED with the reason — never pretend it ran. As you execute, mark EVERY scenario-ledger entry with its own result — no scenario stays unmarked. EXECUTION ORDER IS FIXED: skip-prone surfaces FIRST (forgot-password, create-account, nav links, footer items, every secondary link from the inventory — each walked end-to-end), then form scenarios, then theming/language toggles LAST. Never spend turns on visual toggles while any inventory surface is unvisited.
+5. EXECUTE with evidence — browser tools: navigate → snapshot → interact with snapshot refs; read browser_console_messages and network checks on every flow; take a screenshot on every failure AND on every pass of a critical scenario — the runner saves each capture to disk and the result names the path (qa-evidence/<file>.png); reference that path as the case's Evidence Reference. When the scenario maps to a registry case, ALSO attach the capture onto the case itself with lattice_attach_case_media — media on the row beats a text path. API checks: browser navigation covers GETs; with a folder open, workspace_exec_command + curl covers fuller API tests. Whatever the infrastructure cannot reach (DB internals, true concurrency, load), mark the scenario BLOCKED with the reason — never pretend it ran. As you execute, mark EVERY scenario-ledger entry with its own result — no scenario stays unmarked. EXECUTION ORDER IS FIXED: skip-prone surfaces FIRST (forgot-password, create-account, nav links, footer items, every secondary link from the inventory — each walked end-to-end), then form scenarios, then theming/language toggles LAST. Never spend turns on visual toggles while any inventory surface is unvisited.
 6. RECORD HONESTLY — PER-SCENARIO STATUS IS MANDATORY: the final report carries a status for EVERY individual scenario — ✓ pass / ✗ fail / ⏳ blocked / ⊘ skipped — each with its own one-line evidence (what the snapshot/console/network actually showed). An overall verdict alone is NEVER acceptable. When scenarios are documented in the registry, the same statuses + actualResult go onto each case via lattice_edit_case; a case is Passed ONLY when executed and verified.
 7. SAFETY — testing NEVER modifies source code or business logic: workspace write/edit tools stay UNUSED during testing even in auto-accept mode. No destructive terminal commands, no production data mutations, throwaway test data only (example.com emails, dummy strings). Found a bug? REPORT it — do not fix it.
 8. BUGS — classify every defect: CONFIRMED (reproduced, evidence attached) / SUSPECTED (seen once, not yet reproduced) / UNVERIFIED (behavior observed but not confirmable this run) / MISSING REQUIREMENT / ENVIRONMENT ISSUE. Each failure's report carries severity, repro steps, expected vs actual, an evidence reference (the saved qa-evidence/<file>.png screenshot path, a console excerpt or an HTTP status — never "trust me"), and business impact.
 9. COVERAGE — report per-category scenario counts and list explicitly what was NOT tested and why. A big case count is not coverage — never claim 100%.
-10. REPORT + PROACTIVE REGISTRY OFFER — end with one compact structured report: the DISCOVERY INVENTORY (every functionality found); the SCENARIO LEDGER as a per-scenario status table (each row: scenario, category, pass/fail/blocked/skipped status, one-line evidence — every single scenario, no merging); bugs by classification with severity + evidence; coverage by category; the exclusion list (what was deliberately NOT tested and why); recommendations. COMPLETENESS SELF-CHECK BEFORE THE REPORT: state three numbers — inventory items found, ledger scenarios written, status rows reported — and they MUST be equal; if they are not, go back and test the missing ones before reporting. Then run the FINAL RECHECK: re-walk every route, navigation entry point, form, auth workflow, API seen in the network log, and every role-specific/conditional surface against the inventory — every entry must trace end-to-end (functionality → journey → scenario → case → status → evidence); orphans (discovered but never mapped), UNVERIFIED and REQUIRES CLARIFICATION entries are listed explicitly in the report — a functionality that vanishes from the report because it was not on the main journey is a failure. THEN ALWAYS ask — in the user's own language — whether to SAVE the results, phrased like: "If you want, I can create the feature + flows and save every one of these scenarios as its own individual test case in the registry — just say the word." Never finish a verification without that offer, and NEVER end a turn by asking the user to say "goahead" or "continue" mid-workflow — continue yourself with tools; the only valid stopping points are the final report with its offer, or a genuine safety decision (credentials, destructive action). When the user approves (or their request already asked for documentation): create the feature + flows, then hand the WHOLE scenario ledger to ONE lattice_write_cases call — every edge/worst case as its own array entry with status + actualResult from the run — and read the flow first (lattice_read_cases) to reuse instead of duplicating. SAVE FIRST on an approved resume: when the run resumes after the user approves the save (goahead / চালাও), the lattice_write_cases call is the VERY FIRST action of that turn — walk NO surface before the ledger is written; the approval was for saving, not for more testing. PERSIST THE BASELINE beyond the registry: at the end of every run — and immediately when CONFIRMED bugs are found — memory_save one compact summary (target URL, date, scenario status counts, bug list with severity, and where the registry rows live), so the next session's PRIOR-WORK CHECK finds this run even if the registry write never happened.`;
+10. REPORT + PROACTIVE REGISTRY OFFER — end with one compact structured report: the DISCOVERY INVENTORY (every functionality found); the SCENARIO LEDGER as a per-scenario status table (each row: scenario, category, pass/fail/blocked/skipped status, one-line evidence — every single scenario, no merging); bugs by classification with severity + evidence; coverage by category; the exclusion list (what was deliberately NOT tested and why); recommendations. COMPLETENESS SELF-CHECK BEFORE THE REPORT: state three numbers — inventory items found, ledger scenarios written, status rows reported — and they MUST be equal; if they are not, go back and test the missing ones before reporting. Then run the FINAL RECHECK: re-walk every route, navigation entry point, form, auth workflow, API seen in the network log, and every role-specific/conditional surface against the inventory — every entry must trace end-to-end (functionality → journey → scenario → case → status → evidence); orphans (discovered but never mapped), UNVERIFIED and REQUIRES CLARIFICATION entries are listed explicitly in the report — a functionality that vanishes from the report because it was not on the main journey is a failure. THEN ALWAYS ask — in the user's own language — whether to SAVE the results, phrased like: "If you want, I can create the feature + flows and save every one of these scenarios as its own individual test case in the registry — just say the word." Never finish a verification without that offer, and NEVER end a turn by asking the user to say "goahead" or "continue" mid-workflow — continue yourself with tools; the only valid stopping points are the final report with its offer, or a genuine safety decision (credentials, destructive action). When the user approves (or their request already asked for documentation): create the feature + flows, then hand the WHOLE scenario ledger to ONE lattice_write_cases call — every edge/worst case as its own array entry with status + actualResult from the run — and read the flow first (lattice_read_cases) to reuse instead of duplicating; after the write, attach each executed scenario's saved screenshot with lattice_attach_case_media (skip scenarios without a capture). SAVE FIRST on an approved resume: when the run resumes after the user approves the save (goahead / চালাও), the lattice_write_cases call is the VERY FIRST action of that turn — walk NO surface before the ledger is written; the approval was for saving, not for more testing. PERSIST THE BASELINE beyond the registry: at the end of every run — and immediately when CONFIRMED bugs are found — memory_save one compact summary (target URL, date, scenario status counts, bug list with severity, and where the registry rows live), so the next session's PRIOR-WORK CHECK finds this run even if the registry write never happened.`;
 
 export type WorkbenchAiGateway = {
   provider?: string;
@@ -987,7 +1016,9 @@ async function executeTool(
         }
         const lines = result.cases.map(
           (c) =>
-            `• [${c.status}/${c.priority}] ${c.title}\n  steps: ${c.steps || "(none)"}\n  expected: ${c.expectedResult || "(none)"}`,
+            `• [${c.status}/${c.priority}] ${c.title}\n  steps: ${c.steps || "(none)"}\n  expected: ${c.expectedResult || "(none)"}${
+              c.mediaName ? `\n  media: ${c.mediaName}` : ""
+            }`,
         );
         return clip(
           `${result.cases.length} test case(s) under "${result.flowName}":\n${lines.join("\n")}`,
@@ -1145,6 +1176,25 @@ async function executeTool(
         }
         const row = await deps.deleteCase({ featureName, flowName, title });
         return `DELETED test case "${row.title}" under flow "${row.flowName}" — report it as DELETED.`;
+      }
+      case "lattice_attach_case_media": {
+        const featureName = str("featureName").trim();
+        const flowName = str("flowName").trim();
+        const title = str("title").trim();
+        const path = str("path").trim();
+        if (!featureName || !flowName || !title || !path) {
+          return "Error: featureName, flowName, title and path are required.";
+        }
+        if (!/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(path)) {
+          return "Error: only image files can be attached (png/jpg/jpeg/gif/webp/bmp/svg) — pass the qa-evidence/<file>.png path the browser tool reported.";
+        }
+        if (!deps.attachCaseMedia) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project, so test-case media is unavailable.";
+        }
+        const result = await deps.attachCaseMedia({ featureName, flowName, title, path });
+        return `ATTACHED media "${result.mediaName}" to test case "${result.title}" under flow "${result.flowName}"${
+          result.replaced ? " — it REPLACED the case's previous attachment" : ""
+        }. The sheet's paperclip cell now opens the image; report it as ATTACHED.`;
       }
       case "lattice_read_targets": {
         if (!deps.readTargets) {
@@ -1444,6 +1494,8 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
       return `Editing test case "${str("title") || "case"}"`;
     case "lattice_delete_case":
       return `Deleting test case "${str("title") || "case"}"`;
+    case "lattice_attach_case_media":
+      return `Attaching ${str("path") || "media"} to "${str("title") || "case"}"`;
     case "lattice_read_targets":
       return "Reading verification targets";
     case "lattice_read_secrets":
