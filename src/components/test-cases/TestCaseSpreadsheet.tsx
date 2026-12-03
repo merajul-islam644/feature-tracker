@@ -21,8 +21,10 @@ import {
   Maximize2,
   Minimize2,
   MoreVertical,
+  Paperclip,
   Pencil,
   Trash2,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -48,7 +50,22 @@ import {
   type TestCaseStatus,
 } from "@/lib/blocks/data";
 import { useT } from "@/lib/blocks/i18n";
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  fetchFileDownloadUrl,
+  presignUpload,
+  uploadToPresignedUrl,
+} from "@/lib/blocks/files";
 import { cn } from "@/lib/utils";
+
+/** Media uploads: image/video only, provider-direct via the presigned
+ *  URL — bytes never pass through the Blocks API host. */
+const MEDIA_ACCEPT = "image/*,video/*";
+const MEDIA_MAX_BYTES = 50 * 1024 * 1024;
 
 // Per-column placeholder copy shown inside an empty editable cell.
 // Two surfaces use this map: the read-only empty cell (which used
@@ -378,6 +395,146 @@ export function TestCaseSpreadsheet({
     beginEdit(row.id, "title", row.title);
   };
 
+  /** The id of the row whose media upload is in flight (spinner on its
+   *  paperclip). One at a time keeps the UX simple and the state small. */
+  const [uploadingMediaRowId, setUploadingMediaRowId] = useState<
+    string | null
+  >(null);
+
+  // Media upload: presign → provider-direct PUT → PATCH the row with the
+  // display name + storage fileId. The row keeps the required fields
+  // (featureId / flowId / status / title) forward so the PATCH passes.
+  const handleMediaUpload = (row: TestCase, file: File) => {
+    if (!/^(image|video)\//.test(file.type)) {
+      toast.error("Only image or video files can be attached.");
+      return;
+    }
+    if (file.size > MEDIA_MAX_BYTES) {
+      toast.error("Media too large — keep it under 50 MB.");
+      return;
+    }
+    setUploadingMediaRowId(row.id);
+    (async () => {
+      const { uploadUrl, fileId } = await presignUpload({
+        fileName: file.name,
+        contentType: file.type,
+        tags: "test-case-media",
+      });
+      await uploadToPresignedUrl(uploadUrl, file, file.type);
+      updateCase.mutate(
+        {
+          id: row.id,
+          featureId,
+          flowId,
+          status: row.status,
+          title: row.title,
+          mediaName: file.name,
+          mediaFileId: fileId,
+        },
+        {
+          onSuccess: () => setSavedAt(Date.now()),
+          onError: (err) =>
+            toast.error(
+              err instanceof Error
+                ? err.message
+                : "Could not attach media.",
+            ),
+        },
+      );
+    })()
+      .catch((err) =>
+        toast.error(
+          err instanceof Error ? err.message : "Media upload failed.",
+        ),
+      )
+      .finally(() => setUploadingMediaRowId(null));
+  };
+
+  // Open the attached media — IN-APP modal, not a browser tab. files.get
+  // hands out a provider-signed URL on demand (Private access — URLs are
+  // short-lived), so we resolve fresh at open time; the modal shows the
+  // image inline or a <video> player while the URL fetch is in flight.
+  const [mediaPreview, setMediaPreview] = useState<{
+    name: string;
+    fileId: string;
+  } | null>(null);
+  const [mediaPreviewUrl, setMediaPreviewUrl] = useState<string | null>(null);
+  const [mediaPreviewError, setMediaPreviewError] = useState(false);
+  /** null = fill the stage (small images upscale so they're actually
+   *  visible); a number = explicit scale (1 = 100%). */
+  const [mediaZoom, setMediaZoom] = useState<number | null>(null);
+  const [mediaNatural, setMediaNatural] = useState<{
+    w: number;
+    h: number;
+  } | null>(null);
+  const mediaStageRef = useRef<HTMLDivElement>(null);
+
+  const openMediaPreview = (row: TestCase) => {
+    if (!row.mediaFileId) return;
+    setMediaPreview({ name: row.mediaName, fileId: row.mediaFileId });
+    setMediaPreviewUrl(null);
+    setMediaPreviewError(false);
+    setMediaZoom(null);
+    setMediaNatural(null);
+  };
+
+  useEffect(() => {
+    if (!mediaPreview) return;
+    let cancelled = false;
+    fetchFileDownloadUrl(mediaPreview.fileId)
+      .then((url) => {
+        if (!cancelled) setMediaPreviewUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setMediaPreviewError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaPreview]);
+
+  const closeMediaPreview = () => {
+    setMediaPreview(null);
+    setMediaPreviewUrl(null);
+    setMediaPreviewError(false);
+    setMediaZoom(null);
+    setMediaNatural(null);
+  };
+
+  const isVideoName = (name: string): boolean =>
+    /\.(mp4|webm|mov|m4v|avi|mkv)$/i.test(name);
+
+  /** Scale that fits the whole picture inside the stage (upscales small
+   *  images — a 222px pic in a 700px stage is exactly the "too small to
+   *  read" case). Recomputed when the stage size changes. */
+  const [mediaStageSize, setMediaStageSize] = useState({
+    w: 0,
+    h: 0,
+  });
+  useEffect(() => {
+    const stage = mediaStageRef.current;
+    if (!stage || !mediaPreview) return;
+    const measure = () =>
+      setMediaStageSize({
+        w: stage.clientWidth,
+        h: stage.clientHeight,
+      });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [mediaPreview, mediaPreviewUrl]);
+  const mediaFitScale = useMemo(() => {
+    if (!mediaNatural || mediaStageSize.w === 0 || mediaStageSize.h === 0) {
+      return 1;
+    }
+    return Math.min(
+      (mediaStageSize.w - 32) / mediaNatural.w,
+      (mediaStageSize.h - 32) / mediaNatural.h,
+    );
+  }, [mediaNatural, mediaStageSize]);
+  const mediaScale = mediaZoom ?? mediaFitScale;
+
   // Compute a fresh `order` string that slots the new row at
   // `targetIndex` (0-based) in the current `sortedRows` array.
   // Strategy: midpoint between the neighbours' `order` values when
@@ -465,6 +622,144 @@ export function TestCaseSpreadsheet({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {/* Media preview modal — the attached pic/video opens INSIDE the
+          app (image inline, video in a player) instead of a browser
+          tab; "Open in new tab" stays as the escape hatch. */}
+      <Dialog
+        open={mediaPreview !== null}
+        onOpenChange={(open) => {
+          if (!open) closeMediaPreview();
+        }}
+      >
+        <DialogContent className="flex h-[85vh] max-w-[min(94vw,1400px)] flex-col">
+          <button
+            aria-label="Close media preview"
+            className="absolute right-3 top-3 z-10 inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background/80 text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={closeMediaPreview}
+            title="Close"
+            type="button"
+          >
+            <X aria-hidden="true" size={16} />
+          </button>
+          <DialogTitle className="truncate pr-12 text-sm font-medium">
+            {mediaPreview?.name}
+          </DialogTitle>
+          <div className="flex shrink-0 items-center gap-1.5 border-b border-border px-3 py-1.5">
+            <button
+              aria-label="Zoom out"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border text-foreground hover:bg-accent"
+              disabled={!mediaPreviewUrl}
+              onClick={() =>
+                setMediaZoom((current) => {
+                  const base = current ?? mediaFitScale;
+                  return Math.max(0.05, Number((base * 0.8).toFixed(2)));
+                })
+              }
+              title="Zoom out"
+              type="button"
+            >
+              −
+            </button>
+            <span className="min-w-[52px] text-center text-xs text-muted-foreground">
+              {mediaZoom === null ? "Fill" : `${Math.round(mediaZoom * 100)}%`}
+            </span>
+            <button
+              aria-label="Zoom in"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border text-foreground hover:bg-accent"
+              disabled={!mediaPreviewUrl}
+              onClick={() =>
+                setMediaZoom((current) => {
+                  const base = current ?? mediaFitScale;
+                  return Math.min(6, Number((base * 1.25).toFixed(2)));
+                })
+              }
+              title="Zoom in"
+              type="button"
+            >
+              +
+            </button>
+            <button
+              className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
+              disabled={mediaZoom === 1}
+              onClick={() => setMediaZoom(1)}
+              title="Actual pixels"
+              type="button"
+            >
+              100%
+            </button>
+            <button
+              className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
+              disabled={mediaZoom === null}
+              onClick={() => setMediaZoom(null)}
+              title="Fill the stage"
+              type="button"
+            >
+              Fill
+            </button>
+            <span className="ml-auto truncate text-xs text-muted-foreground">
+              {mediaPreview?.name}
+            </span>
+          </div>
+          <div
+            className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-md border border-border bg-muted/30 p-3"
+            ref={mediaStageRef}
+          >
+            {mediaPreviewError ? (
+              <span className="text-sm text-muted-foreground">
+                Could not load the media — it may have been deleted.
+              </span>
+            ) : !mediaPreviewUrl ? (
+              <Loader2
+                aria-hidden="true"
+                className="h-6 w-6 animate-spin text-muted-foreground"
+              />
+            ) : isVideoName(mediaPreview?.name ?? "") ? (
+              <video
+                className="max-h-full max-w-full"
+                controls
+                src={mediaPreviewUrl}
+              />
+            ) : (
+              <img
+                alt={mediaPreview?.name ?? "Media preview"}
+                className="shrink-0"
+                onLoad={(event) =>
+                  setMediaNatural({
+                    w: event.currentTarget.naturalWidth,
+                    h: event.currentTarget.naturalHeight,
+                  })
+                }
+                src={mediaPreviewUrl}
+                style={
+                  mediaNatural
+                    ? {
+                        height: Math.max(
+                          1,
+                          Math.round(mediaNatural.h * mediaScale),
+                        ),
+                        width: Math.max(
+                          1,
+                          Math.round(mediaNatural.w * mediaScale),
+                        ),
+                      }
+                    : undefined
+                }
+              />
+            )}
+          </div>
+          <a
+            className="self-start text-xs text-muted-foreground underline-offset-2 hover:underline"
+            href={mediaPreviewUrl ?? "#"}
+            onClick={(event) => {
+              if (!mediaPreviewUrl) event.preventDefault();
+            }}
+            rel="noreferrer"
+            target="_blank"
+          >
+            Open in new tab ↗
+          </a>
+        </DialogContent>
+      </Dialog>
       {/* Toolbar — case count on the left, controls on the right.
           Status legend and filter chips land here in v2 once the row
           count justifies the chrome. `shrink-0` so the toolbar stays
@@ -577,13 +872,16 @@ export function TestCaseSpreadsheet({
                 Expected
               </th>
               <th className="border-b border-border px-3 py-2">Actual</th>
+              <th className="w-44 border-b border-border px-3 py-2">
+                Media
+              </th>
             </tr>
           </thead>
           <tbody>
             {casesQuery.isLoading ? (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={9}
                   className="border-b border-border px-3 py-6 text-center text-sm text-muted-foreground"
                 >
                   Loading…
@@ -592,7 +890,7 @@ export function TestCaseSpreadsheet({
             ) : sortedRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={9}
                   className="border-b border-border px-3 py-6 text-center text-sm text-muted-foreground"
                 >
                   No test cases yet — placeholders are being added.
@@ -760,12 +1058,105 @@ export function TestCaseSpreadsheet({
                     onInsertBelow={() => handleInsertBelow(row)}
                     readOnly={readOnly}
                   />
+                  <td className="border-b border-border px-3 py-2 align-top">
+                    {/* Media column — the attached pic/video. The name
+                        opens the storage-signed download URL on click;
+                        the paperclip uploads (or replaces) via presign
+                        + provider-direct PUT. Read-only viewers see the
+                        name + open link but no upload button. */}
+                    <MediaCell
+                      onOpen={() => openMediaPreview(row)}
+                      onUpload={(file) => handleMediaUpload(row, file)}
+                      readOnly={readOnly}
+                      row={row}
+                      uploading={uploadingMediaRowId === row.id}
+                    />
+                  </td>
                 </tr>
               ))
             )}
           </tbody>
         </table>
       </div>
+    </div>
+  );
+}
+
+/** Media column cell — shows the attached file's display name (click
+ *  opens the storage-signed download URL) plus a paperclip that uploads
+ *  or replaces the pic/video. The hidden file input lives per-cell so
+ *  each row picks its own file. */
+function MediaCell({
+  row,
+  readOnly,
+  uploading,
+  onUpload,
+  onOpen,
+}: {
+  row: TestCase;
+  readOnly: boolean;
+  uploading: boolean;
+  onUpload: (file: File) => void;
+  onOpen: () => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <div className="flex items-center gap-1.5">
+      {row.mediaName ? (
+        <button
+          className="max-w-[170px] truncate text-left text-xs text-primary underline-offset-2 hover:underline"
+          disabled={uploading}
+          onClick={onOpen}
+          title={`${row.mediaName} — click to open`}
+          type="button"
+        >
+          {row.mediaName}
+        </button>
+      ) : (
+        <span className="text-xs text-muted-foreground">—</span>
+      )}
+      {!readOnly && (
+        <>
+          <input
+            accept={MEDIA_ACCEPT}
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) onUpload(file);
+              // Reset so picking the SAME file again re-fires onChange.
+              event.target.value = "";
+            }}
+            ref={inputRef}
+            type="file"
+          />
+          <button
+            aria-label={
+              row.mediaName ? "Replace media" : "Upload pic or video"
+            }
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border text-muted-foreground hover:bg-accent hover:text-foreground"
+            disabled={uploading}
+            onClick={() => inputRef.current?.click()}
+            title={
+              row.mediaName
+                ? "Replace media (pic/video)"
+                : "Upload pic/video (max 50 MB)"
+            }
+            type="button"
+          >
+            {uploading ? (
+              <Loader2
+                aria-hidden="true"
+                className="h-3.5 w-3.5 animate-spin"
+              />
+            ) : (
+              <Paperclip
+                aria-hidden="true"
+                className="h-3.5 w-3.5"
+              />
+            )}
+          </button>
+        </>
+      )}
     </div>
   );
 }
