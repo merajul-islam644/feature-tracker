@@ -55,6 +55,7 @@ import {
   useAddCustomVerificationCheck,
   useUpdateCustomVerificationCheck,
   useRemoveCustomVerificationCheck,
+  useBackfillCatalogChecks,
   canEditVerificationChecks,
 } from "@/lib/blocks/hooks";
 import type { EnvVerificationCheck } from "@/lib/blocks/data";
@@ -314,6 +315,49 @@ export function useIssueTracker() {
     { enabled: trackerDataGate },
   );
   const checkRows = checksQuery.data ?? [];
+
+  // Catalog backfill (2026-12 expansion): envs seeded before a catalog
+  // expansion carry only the check rows that existed at seed time. Once
+  // this env's rows are loaded and non-empty (schema deployed + env
+  // seeded at least once), create rows for any catalog check missing
+  // here — enabled "false", nothing pre-selected. Once per env per
+  // session: the mutation invalidates the query and the guard keeps a
+  // role-gated or failed create from looping. Viewers/developers see the
+  // rows a writer's visit backfilled; until then the matrix shows what
+  // exists, and unknown ids still render via the catalog merge.
+  const backfillChecks = useBackfillCatalogChecks();
+  const backfillAttemptedFor = useRef<Set<string>>(new Set());
+  const activeEnvForBackfill = activeEnv;
+  useEffect(() => {
+    if (!activeEnvForBackfill || !activeEnvironmentId) return;
+    // Same readiness the store exposes as `checksReady` — computed here
+    // because the effect needs the raw loading flag (the exposed field
+    // only exists on the hook's return object).
+    if (checksQuery.isLoading || checkRows.length === 0) return;
+    const envKey = `${activeEnvForBackfill.projectId}::${activeEnvironmentId}`;
+    if (backfillAttemptedFor.current.has(envKey)) return;
+    const known = new Set(checkRows.map((r) => r.checkId));
+    const missing = verificationChecks.filter((c) => !known.has(c.id));
+    if (missing.length === 0) return;
+    backfillAttemptedFor.current.add(envKey);
+    backfillChecks
+      .mutateAsync({
+        projectId: activeEnvForBackfill.projectId,
+        environmentId: activeEnvironmentId,
+        missing,
+      })
+      .catch(() => {
+        // Role gate (viewer/developer) or gateway failure — the env keeps
+        // its current catalog; reload retries. The matrix still renders
+        // the rows that exist, so nothing breaks visually.
+      });
+  }, [
+    activeEnvForBackfill,
+    activeEnvironmentId,
+    checksQuery.isLoading,
+    checkRows,
+    backfillChecks,
+  ]);
 
   // User preference row — the canonical store for device + activeSession.
   // Read+write through `useUserPreference` / `useSaveUserPreference`. The

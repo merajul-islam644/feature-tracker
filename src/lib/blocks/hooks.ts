@@ -141,6 +141,7 @@ import type {
   Issue,
   IssueStatus,
   Secret,
+  VerificationCheck,
   VerificationTarget,
 } from "@/types/issue-tracker";
 
@@ -9081,6 +9082,66 @@ export function useAddCustomVerificationCheck(): UseMutationResult<
         queryKey: queryKeys.verificationChecks(
           next.projectId,
           next.environmentId,
+        ),
+      });
+    },
+  });
+}
+
+// Backfill: environments seeded BEFORE a catalog expansion carry only the
+// check rows that existed at their seed time (the migration script only
+// touches envs with ZERO rows, and `seedBuiltinChecks` runs only on env
+// creation). This mutation creates the missing catalog rows for one env —
+// source "builtin", enabled "false" (nothing pre-selected, same directive
+// as the v2.1 seeds) — so the Scope page offers the full catalog without
+// touching existing selections, execution behavior or history. Existing
+// rows are never rewritten: renames/strategies ride at display level via
+// the catalog merge in the scope matrix.
+export interface BackfillCatalogChecksInput {
+  projectId: string;
+  environmentId: string;
+  /** Catalog checks that have NO row in this env yet. */
+  missing: VerificationCheck[];
+}
+
+export function useBackfillCatalogChecks(): UseMutationResult<
+  { created: number },
+  Error,
+  BackfillCatalogChecksInput
+> {
+  const { currentUser } = useAuth();
+  const qc = useQueryClient();
+  // Tester/manager guard — same QA-state policy as the toggle above.
+  const mayEdit = canEditVerificationChecks(currentUser);
+  return useMutation({
+    mutationFn: async ({ projectId, environmentId, missing }) => {
+      if (!mayEdit) {
+        throw new Error(
+          "Only testers and managers can backfill verification checks.",
+        );
+      }
+      for (const check of missing) {
+        // Full requiredOn-"Both" echo set (projectId, environmentId,
+        // source, checkId, label, enabled) — same contract as the custom
+        // create above; description/recommended are optional.
+        await verificationChecksCollection.create({
+          projectId,
+          environmentId,
+          source: "builtin",
+          checkId: check.id,
+          label: check.label,
+          description: check.description,
+          recommended: String(check.recommended),
+          enabled: "false",
+        });
+      }
+      return { created: missing.length };
+    },
+    onSuccess: (_res, input) => {
+      qc.invalidateQueries({
+        queryKey: queryKeys.verificationChecks(
+          input.projectId,
+          input.environmentId,
         ),
       });
     },
