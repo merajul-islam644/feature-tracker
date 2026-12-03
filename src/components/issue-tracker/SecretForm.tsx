@@ -186,7 +186,9 @@ export function SecretForm({
           </p>
         )}
         <p className="text-xs text-muted-foreground">
-          Passwords are kept only for the current session and never written to local storage.
+          The password is mirrored into an owner-only vault (RLS-gated so only
+          your account can ever read it back) for AI verification runs. The
+          Secrets list itself keeps showing only the masked display value.
         </p>
       </div>
 

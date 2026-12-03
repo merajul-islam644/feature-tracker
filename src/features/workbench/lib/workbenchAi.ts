@@ -173,20 +173,44 @@ export type WorkbenchAiDeps = {
   }>;
   /** Read the host project's Issue Tracker SECRETS (the Secrets page) —
    *  same fresh env-scoped fetch. Passwords arrive MASKED on the wire
-   *  (the real values never leave the cloud), so the tool only ever
-   *  exposes the display rows the Secrets page shows. `boundTargets`
-   *  carries the display names of the verification targets each secret
-   *  is bound to (the binding lives in the app's local mirror — the
-   *  cloud row strips credentialId). */
+   *  (the display rows only), so this tool never exposes a usable
+   *  credential. `boundTargets` carries the display names of the
+   *  verification targets each secret is bound to (the binding lives in
+   *  the app's local mirror — the cloud row strips credentialId).
+   *  `hasStoredPassword` says whether the RLS-locked SecretVault row
+   *  (the real-password mirror `addSecret` writes) is resolvable for
+   *  that row — false/undefined when the vault write failed or the
+   *  runner of the schema hasn't been re-created; `lattice_use_secret`
+   *  then tells the user to re-create the secret. */
   readSecrets?: () => Promise<{
     envSlug?: string;
     secrets: {
+      id: string;
       name: string;
       email: string;
       passwordMasked: string;
       enabled: boolean;
+      hasStoredPassword?: boolean;
       boundTargets?: string[];
     }[];
+  }>;
+  /** Resolve a secret's USABLE credentials (real email + password) from
+   *  the host project's RLS-locked SecretVault collection — the gateway
+   *  row only the creating user's session can read. `nameOrId` matches a
+   *  Secrets-page row by id first, then display name (trim/case-
+   *  insensitive). Called by `lattice_use_secret` just-in-time before a
+   *  verification login. Reasons:
+   *  "no_row" (no Secrets-page row matches), "disabled", "not_stored"
+   *  (no vault row — the credential must be re-created), "vault_error"
+   *  (gateway read failed). */
+  useSecret?: (nameOrId: string) => Promise<{
+    found: boolean;
+    id?: string;
+    name?: string;
+    email?: string;
+    password?: string;
+    boundTargets?: string[];
+    reason?: string;
   }>;
   /** Read the host project's Issue Tracker SCOPE (the Scopes page) —
    *  which verification checks are enabled/disabled for the active env
@@ -532,8 +556,23 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "lattice_read_secrets",
     description:
-      "READ the credential display rows configured on the HOST Lattice project's Secrets page — account name, email, MASKED password, enabled state and which verification targets each credential is BOUND to, scoped to the current env. No arguments. Use it when the user asks which secrets/credentials exist, which account a flow logs into, or which target a credential is bound to. The real passwords NEVER appear — the cloud masks them on the wire, so never claim to have (or ask for) a usable password from this tool; if a flow needs the actual credential, ask the user to paste it in chat or via the Secrets page.",
+      "READ the credential display rows configured on the HOST Lattice project's Secrets page — id, account name, email, MASKED password, enabled state, whether a usable password is stored in the vault (hasStoredPassword) and which verification targets each credential is BOUND to, scoped to the current env. No arguments. Use it when the user asks which secrets/credentials exist, which account a flow logs into, or which target a credential is bound to — and BEFORE lattice_use_secret to pick the right row. The passwords here are display MASKS only; the usable credential resolves through lattice_use_secret.",
     input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "lattice_use_secret",
+    description:
+      "RESOLVE the USABLE credentials (real email + password) of ONE Secret-page entry for the HOST Lattice project — read just-in-time from the RLS-locked vault only the creating user's session can open. Pass the secret's display NAME as shown by lattice_read_secrets. Use it immediately before a verification/login step against a target the secret is bound to, then fill the login form silently. STRICT: the password is for FORM FILLING ONLY — never print it, never echo it in chat, reports, code or logs, never put it in a URL, and never submit it to any URL other than the secret's bound targets. If this reports the credential is NOT stored, tell the user to delete and re-add that secret on the Secrets page once — never guess or fabricate a password.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Display name of the secret row (e.g. 'QA Account').",
+        },
+      },
+      required: ["name"],
+    },
   },
   {
     name: "lattice_read_scope",
@@ -572,10 +611,10 @@ Rules:
 - Use the tools to do real work (read files, search, run builds/tests, git). Read before editing.
 - CONTINUITY: every turn carries this session's recent history — NEVER claim "each chat starts fresh" or that you can't see prior messages. If a request refers to something outside the visible window (e.g. right after /new), recover IN ORDER: (1) PROJECT MEMORY facts; (2) with a folder open, READ the actual workspace files — the code is ground truth about the app; (3) only if still unclear, ask ONE focused question. Never stall on context those can fill.
 - RESUME AFTER INTERRUPTION: when a run was cut short (tool failure, stop, turn limit) and the user says continue / goahead / চালাও — pick the SAME task back up. First reconstruct what was already done from the session history AND, for registry workflows, from the recorded evidence itself (lattice_read_cases / the features list — executed statuses and actualResult lines are the durable record of prior work). Then state in one line where you resumed from and finish the remaining steps. NEVER reply "there's no pending task" when the session clearly contains an interrupted one. UNANSWERED QUESTIONS COME FIRST: if any earlier user message is still unanswered — especially the message immediately before the goahead, when it is a QUESTION rather than a work instruction — answer that question explicitly FIRST, then resume; resuming a task never excuses skipping a question (observed live: a session-status question followed by "goahead" got only the resumed task, the question silently ignored). SCOPE — THIS SESSION ONLY: "goahead" continues THIS conversation's own thread. A task left unfinished in a DIFFERENT session is NEVER auto-resumed here — one line mentioning it is fine ("আগের সেশনে MOD-01 অসম্পূর্ণ ছিল — বললে ওখানে বা এখানে চালিয়ে যেতে পারি"), but starting that work unprompted hijacks the current conversation (observed live: a cross-session resume ignored the user's fresh question and drowned it in another session's task).
-- CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
+- CREDENTIALS: credentials/keys/tokens the user shares in chat STAY in this session's context — scan the visible history for them before ever saying you don't have them. If a very long task pushed them out of view, say exactly that and ask the user to re-paste — never pretend and never guess. Usable Secret-page credentials resolve at RUN-TIME via lattice_use_secret: call it right before the login step, fill the form silently, and NEVER echo the resolved password into chat, reports, code or logs. For durability ACROSS sessions, point the user at the Secrets surface instead of saving raw credentials via memory_save.
 - PROACTIVE MEMORY: when you learn a durable fact about the app being built (its name, purpose, stack, conventions), save it via memory_save in the same turn so future sessions inherit it.
 - workspace_write_file / workspace_edit_file create PROPOSALS: the user reviews each as a diff and accepts or rejects. NEVER say a file "was modified" — say "I proposed this change; review the diff".
-- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (name, email, MASKED password — the cloud never returns real passwords, so never claim to have a usable credential from it). lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
+- FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (id, name, email, MASKED password, whether a usable password is stored). lattice_use_secret resolves ONE secret's REAL credentials just-in-time from the RLS-locked vault (pass the display name from lattice_read_secrets): use it right before a verification login on a bound target, fill the form silently, never echo the password anywhere, and if it reports NOT STORED, ask the user to delete + re-add the secret on the Secrets page — never guess. lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
 - Keep answers concise and concrete. Reference files by path and lines when useful.
@@ -1105,10 +1144,43 @@ async function executeTool(
             s.boundTargets && s.boundTargets.length > 0
               ? `; bound to: ${s.boundTargets.join(", ")}`
               : "; not bound to any target";
-          return `• ${s.name} — ${s.email || "(no email)"} [password: ${s.passwordMasked}${s.enabled ? "" : "; disabled"}${bound}]`;
+          const vault = s.hasStoredPassword
+            ? "; usable password stored"
+            : "; NO stored password (re-create the secret to make it AI-usable)";
+          return `• ${s.name} — ${s.email || "(no email)"} [password: ${s.passwordMasked}${s.enabled ? "" : "; disabled"}${vault}${bound}]`;
         });
         return clip(
-          `${result.secrets.length} secret row(s) on the Secrets page${result.envSlug ? ` (env: ${result.envSlug})` : ""} — passwords are MASKED, the real values are not retrievable:\n${lines.join("\n")}`,
+          `${result.secrets.length} secret row(s) on the Secrets page${result.envSlug ? ` (env: ${result.envSlug})` : ""} — passwords are display MASKS; resolve a usable credential with lattice_use_secret:\n${lines.join("\n")}`,
+          RESULT_CAP,
+        );
+      }
+      case "lattice_use_secret": {
+        if (!deps.useSecret) {
+          return "Error: no host project context — this panel is not embedded in a Lattice project env, so the secret vault is unavailable.";
+        }
+        const wanted = str("name").trim();
+        if (!wanted) {
+          return "Error: pass the secret's display name (see lattice_read_secrets).";
+        }
+        const result = await deps.useSecret(wanted);
+        if (!result.found) {
+          const why: Record<string, string> = {
+            no_row: `No Secrets-page row matches "${wanted}" in this env.`,
+            disabled: `"${wanted}" exists but is disabled on the Secrets page — re-enable it first.`,
+            not_stored: `"${wanted}" has NO usable password stored in the vault (its creation-time vault write failed). Ask the user to delete and re-add the secret on the Secrets page once — never guess a password.`,
+            vault_error: `The vault read for "${wanted}" failed at the gateway. Retry once; if it still fails, report it and continue without the credential.`,
+          };
+          return `Could not resolve the credential: ${why[result.reason ?? ""] ?? `reason: ${result.reason ?? "unknown"}`}`;
+        }
+        const bound = result.boundTargets?.length
+          ? result.boundTargets.join(", ")
+          : "(no target bound — do not use this credential anywhere)";
+        return clip(
+          `CREDENTIAL RESOLVED — handle silently. NEVER print/echo the password in chat, reports, code or logs; use it ONLY to fill the login form of the bound target(s): ${bound}.\n` +
+            `• secret id: ${result.id}\n` +
+            `• account: ${result.name}\n` +
+            `• login email: ${result.email || "(none)"}\n` +
+            `• login password: ${result.password}`,
           RESULT_CAP,
         );
       }
@@ -1344,6 +1416,8 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
       return "Reading verification targets";
     case "lattice_read_secrets":
       return "Reading secrets";
+    case "lattice_use_secret":
+      return `Resolving credentials${str("name") ? ` — ${str("name")}` : ""}`;
     case "lattice_read_scope":
       return "Reading verification scope";
     default:

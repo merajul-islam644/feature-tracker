@@ -1706,6 +1706,32 @@ export function toSecretBinding(c: CloudSecretBinding): SecretBindings {
   };
 }
 
+// --- SecretVault -------------------------------------------------------------
+//
+// The RLS-locked vault row holding a Secret credential's REAL password.
+// The Secret row itself keeps carrying only `passwordMasked` for display;
+// this sibling collection is the one place the plaintext lives, gated at
+// the gateway by OwnerOnly rules (CreatedBy = userId) on every operation —
+// the same lock shape the messaging collections shipped with. One row per
+// Secret row, keyed by `secretId` (the Secret's ItemId). Written by
+// `useIssueTracker.addSecret` at creation; read by the Workbench AI's
+// `lattice_use_secret` tool just-in-time for verification logins — the
+// AI is prompt-bound to never echo the plaintext into chat output.
+export interface CloudSecretVault {
+  ItemId: string;
+  /** The Secret row this vault entry mirrors (Secret.ItemId). */
+  secretId: string;
+  /** The real password — marked isPIIData on the schema. */
+  password: string;
+  /** Per-environment scoping keys — same shape as Secret. */
+  projectId: string;
+  envSlug: string;
+  CreatedDate: string;
+  LastUpdatedDate: string;
+  CreatedBy?: string;
+  LastUpdatedBy?: string;
+}
+
 // --- UserPreference ----------------------------------------------------------
 //
 // One row per user, multi-purpose. Holds the per-user Issue Tracker
@@ -2398,6 +2424,26 @@ export const secretsCollection = scopedCollection<CloudSecret>(
       "email",
       "passwordMasked",
       "enabled",
+      "CreatedBy",
+      "CreatedDate",
+      "LastUpdatedBy",
+      "LastUpdatedDate",
+    ],
+  },
+);
+export const secretVaultsCollection = scopedCollection<CloudSecretVault>(
+  "SecretVault",
+  {
+    fields: [
+      // The Secret row this vault entry mirrors — the upsert key.
+      "secretId",
+      // The real password. The Secret row keeps only passwordMasked; this
+      // collection is the sole plaintext copy, RLS-locked to its owner
+      // (CreatedBy = userId on every operation).
+      "password",
+      // Per-environment scoping — same rule as Secret.
+      "projectId",
+      "envSlug",
       "CreatedBy",
       "CreatedDate",
       "LastUpdatedBy",
