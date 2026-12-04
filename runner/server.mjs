@@ -1635,6 +1635,107 @@ app.get("/playwright/tools", async (_req, res) => {
   }
 });
 
+// Local preview server for workspace FILES — the missing piece behind
+// "open mockup.html in the browser". @playwright/mcp BLOCKS the file:
+// protocol outright ("Access to \"file:\" protocol is blocked"), so a
+// chat model asked to open a workspace file could not navigate there at
+// all — live-observed: it burned minutes spawning Python static servers
+// (`py -m http.server` via start /b), hung the exec tool, littered the
+// user's folder with server.log, and only opened the file after a full
+// dev-server dance. This route lets the runner itself serve files under
+// the OPEN WORKSPACE to the MCP browser over loopback http — the bridge
+// maps any file-ish navigate target onto it (playwright-mcp.mjs
+// normalizeBrowserUrl + serveBase), so ONE browser_navigate opens the
+// page: no external process, no readiness wait, no litter. The page's
+// OWN relative assets (./style.css) work too: the absolute workspace
+// path IS the URL path, so the browser resolves siblings against the
+// same route.
+//
+// Guards: GET-only; the decoded path must be ABSOLUTE and inside the
+// most recently used open workspace (set on every /playwright/call —
+// the browser session being served belongs to that workspace); the
+// extension allowlist keeps secrets (.env, keys, binaries) out; misses
+// are 403/404, never a directory listing.
+let workspaceFileRoot = null;
+
+const WORKSPACE_FILE_MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".yml": "text/plain; charset=utf-8",
+  ".yaml": "text/plain; charset=utf-8",
+};
+
+app.get("/workspace-file/*splat", async (req, res) => {
+  try {
+    if (!workspaceFileRoot) {
+      res.status(403).send("workspace preview: no folder is open in the runner");
+      return;
+    }
+    // Express already decoded each segment once (a literal % in a name
+    // arrives as %) — do NOT decode again, a second decode both corrupts
+    // %-carrying names and throws on raw "%". The splat carries the path
+    // WITHOUT its leading slash: on Windows the drive letter must stay
+    // first ("D:\…"), on POSIX the slash is re-added.
+    const rawSplat = req.params.splat;
+    const splat = Array.isArray(rawSplat) ? rawSplat.join("/") : String(rawSplat ?? "");
+    const abs = process.platform === "win32" ? splat.replace(/\//g, "\\") : `/${splat}`;
+    if (!/^[a-zA-Z]:[\\/]/.test(abs) && !abs.startsWith("/")) {
+      res.status(400).send("workspace preview: absolute file path required");
+      return;
+    }
+    const rel = path.relative(path.resolve(workspaceFileRoot), path.resolve(abs));
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      res.status(403).send("workspace preview: path is outside the open folder");
+      return;
+    }
+    const mime = WORKSPACE_FILE_MIME[path.extname(abs).toLowerCase()];
+    if (!mime) {
+      res.status(403).send("workspace preview: file type not previewable");
+      return;
+    }
+    const data = await readFile(abs);
+    res.type(mime).send(data);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      // Redirect-by-value: chat models keep GUESSING folder prefixes for
+      // workspace files ("src/mockup.html" while the file sits at the
+      // ROOT — live-observed: they retry the read tool, exec `type`, AND
+      // browser_navigate the wrong path, surfacing raw ENOENT to the
+      // user). When the requested basename EXISTS at the workspace root,
+      // bounce the browser there: the page RENDERS, and the loop dies
+      // because the model is now looking at the real file. No root twin →
+      // an honest, plain 404 (never a raw stack/ENOENT dump).
+      try {
+        const twin = path.join(path.resolve(workspaceFileRoot), path.basename(abs));
+        await stat(twin);
+        res.redirect(302, `/workspace-file/${encodeURIComponent(path.basename(abs))}`);
+        return;
+      } catch {
+        /* no root twin — plain 404 below */
+      }
+      res.status(404).send(`File not found under the open workspace: ${path.basename(abs)}`);
+      return;
+    }
+    res.status(500).send(String(error?.message || error));
+  }
+});
+
 app.post("/playwright/call", async (req, res) => {
   const body = req.body ?? {};
   if (typeof body.tool !== "string" || !body.tool.trim()) {
@@ -1648,12 +1749,25 @@ app.post("/playwright/call", async (req, res) => {
   // unresolvable root is IGNORED, not a 4xx: evidence saving must
   // never break the browser call itself.
   let evidenceDir;
+  let safeRoot;
   if (typeof body.root === "string" && body.root.trim()) {
-    const safeRoot = safeResolveUserFolder(body.root, ".");
-    if (safeRoot) evidenceDir = path.join(safeRoot, "qa-evidence");
+    safeRoot = safeResolveUserFolder(body.root, ".");
+    if (safeRoot) {
+      evidenceDir = path.join(safeRoot, "qa-evidence");
+      // The browser session these calls drive previews THIS workspace —
+      // remember it so /workspace-file can serve its files to the page.
+      workspaceFileRoot = safeRoot;
+    }
   }
   try {
-    const result = await callPlaywrightTool(body.tool, body.arguments ?? {}, { evidenceDir });
+    // root lets relative navigate targets (page.html) resolve against the
+    // OPEN WORKSPACE; serveBase lets file-ish targets map onto the
+    // guarded local preview route (the MCP blocks the file: protocol).
+    const result = await callPlaywrightTool(body.tool, body.arguments ?? {}, {
+      evidenceDir,
+      root: safeRoot,
+      serveBase: `http://127.0.0.1:${PORT}/workspace-file`,
+    });
     res.json({ tool: body.tool, result: result.text, images: result.images });
   } catch (error) {
     res.status(502).json({
