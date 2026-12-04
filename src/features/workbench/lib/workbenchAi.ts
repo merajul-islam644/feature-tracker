@@ -815,7 +815,7 @@ async function executeTool(
           return `APPLIED ${path} directly (${content.length} chars) — auto-accept mode is ON, no review gate. Report it as APPLIED, never as proposed.`;
         }
         deps.proposeEdit(path, content, `Write ${path}`);
-        return `PROPOSED full rewrite of ${path} (${content.length} chars). The user will review the diff and accept or reject — do NOT assume it was applied.`;
+        return `PROPOSED full rewrite of ${path} (${content.length} chars). The proposal card is now visible in the panel — the user reviews and accepts/rejects on their own schedule. Do NOT assume it was applied, and do NOT re-propose this same file in a later turn (that creates duplicate proposal cards) — once proposed, move on to the next file or the next step, and read the file back only AFTER the user says they accepted it.`;
       }
       case "workspace_edit_file": {
         const path = str("path");
