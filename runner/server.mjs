@@ -1669,6 +1669,26 @@ app.post("/playwright/call", async (req, res) => {
 // One child per port; /stop kills it.
 const devServers = new Map(); // port → child
 
+/** True when something answers HTTP with a non-5xx on this port. Used by
+ *  every dev-server decision — a port that answers IS the goal (see the
+ *  pre-spawn probe below), so "is it up" must always be measured, never
+ *  inferred from bookkeeping. Both loopback stacks are probed: vite's
+ *  default host "localhost" binds whichever family dns.lookup resolves
+ *  first — live-observed [::1]-only on this machine — so an IPv4-only
+ *  probe reports a healthy server dead and the agent starts "fixing"
+ *  perfectly good project files. */
+async function probePort(port) {
+  for (const host of ["127.0.0.1", "[::1]"]) {
+    try {
+      const probe = await fetch(`http://${host}:${port}/`, { signal: AbortSignal.timeout(1_500) });
+      if (probe.status < 500) return true;
+    } catch {
+      /* not on this stack — try the other */
+    }
+  }
+  return false;
+}
+
 app.post("/api/devserver/start", async (req, res) => {
   const { root, command } = req.body ?? {};
   const port = Number(req.body?.port) || 5174;
@@ -1683,8 +1703,28 @@ app.post("/api/devserver/start", async (req, res) => {
   }
   const existing = devServers.get(port);
   if (existing && existing.exitCode === null) {
-    res.json({ ok: true, url: `http://localhost:${port}`, reused: true });
-    return;
+    // The map entry only means the shell child never exited — NOT that
+    // the dev server answers. Live-observed lie: `npm run dev --port N`
+    // (broken flag forwarding, see the line-building below) left vite
+    // running on the WRONG port while the cmd/npm chain stayed alive, so
+    // this fast-path kept returning reused:true while nothing served and
+    // the chat agent curled a dead port forever. Measure, then trust.
+    if (await probePort(port)) {
+      res.json({ ok: true, url: `http://localhost:${port}`, reused: true });
+      return;
+    }
+    // Wedged chain (shell alive, server gone): kill the tree and spawn
+    // fresh instead of reporting success over a dead port.
+    try {
+      if (process.platform === "win32") {
+        spawn("taskkill", ["/PID", String(existing.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } else {
+        try { process.kill(-existing.pid, "SIGKILL"); } catch { existing.kill("SIGKILL"); }
+      }
+    } catch {
+      /* already gone */
+    }
+    devServers.delete(port);
   }
   // Probe BEFORE spawning: a server can already own this port without
   // this runner knowing — started by a previous runner instance (its
@@ -1694,18 +1734,25 @@ app.post("/api/devserver/start", async (req, res) => {
   // poll burned 40s → 504 → the chat agent concluded "no server" and
   // retried forever. A port that already answers HTTP IS the goal —
   // report success instead of fighting it.
-  try {
-    const probe = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1_500) });
-    if (probe.status < 500) {
-      res.json({ ok: true, url: `http://localhost:${port}`, port, reused: true, alreadyRunning: true });
-      return;
-    }
-  } catch {
-    /* nothing on the port — spawn below */
+  if (await probePort(port)) {
+    res.json({ ok: true, url: `http://localhost:${port}`, port, reused: true, alreadyRunning: true });
+    return;
   }
   const isWin = process.platform === "win32";
-  const full = `${command} -- --port ${port}`.replace("-- --port", "--port").replace("--  --port", "--port");
-  const line = /--port/.test(command) ? command : full;
+  // Port injection must respect the wrapper. `npm run dev` forwards args
+  // to the script ONLY across a literal `--`; without it npm parses
+  // `--port N` as its own config and what reaches vite depends on npm's
+  // arg mangling — live-observed: vite received the bare positional
+  // `N`, treated it as its ROOT directory, served elsewhere, and the
+  // readiness probe on N burned 40s → 504 → the agent concluded the
+  // project was broken and rewrote it from scratch. Commands that carry
+  // their own --port pass untouched; `run`-style wrappers get `--`;
+  // direct commands (vite, node …) get the flag appended.
+  const line = /--port/.test(command)
+    ? command
+    : /\brun\b/.test(command)
+      ? `${command} -- --port ${port}`
+      : `${command} --port ${port}`;
   const shell = isWin ? "cmd.exe" : "/bin/bash";
   const shellArgs = isWin ? ["/d", "/s", "/c", line] : ["-lc", line];
   let child;
@@ -1715,31 +1762,53 @@ app.post("/api/devserver/start", async (req, res) => {
     // CREATE_NO_WINDOW that windowsHide requests) — every dev-server start
     // popped a visible cmd.exe on the user's desktop. Without detached,
     // CREATE_NO_WINDOW hides it; the child still survives this runner's
-    // exit (stdio "ignore", no job object ties them together), and
-    // child.pid stays the real shell so the taskkill /T stop path works.
-    child = spawn(shell, shellArgs, { cwd: safe, windowsHide: true, stdio: "ignore" });
+    // exit (no job object ties them together), and child.pid stays the
+    // real shell so the taskkill /T stop path works.
+    // stderr is captured (stdout stays ignored) so a failed start carries
+    // the REAL error — without it the agent only ever saw "did not become
+    // ready" and reacted by rewriting the whole project. If this runner
+    // dies, the child's stderr becomes a dead pipe; vite writes stderr
+    // rarely, and a wedged server is now cleaned up on the next start.
+    child = spawn(shell, shellArgs, { cwd: safe, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
   } catch (error) {
     res.status(500).json({ error: String(error?.message || error).slice(0, 300) });
     return;
   }
+  let stderrTail = "";
+  child.stderr?.on("data", (chunk) => {
+    stderrTail = (stderrTail + chunk.toString()).slice(-4_000);
+  });
+  child.stderr?.on("error", () => { /* dead pipe after a runner restart — nothing to do */ });
   child.on("exit", () => {
     if (devServers.get(port) === child) devServers.delete(port);
   });
   devServers.set(port, child);
-  // Readiness poll: up to 40s for the port to answer HTTP.
-  const deadline = Date.now() + 40_000;
+  // Readiness poll: up to 40s for the port to answer HTTP. Abort early
+  // the moment the chain exits — waiting out the clock for a dead server
+  // only delays the honest answer.
+  const startedAt = Date.now();
+  const deadline = startedAt + 40_000;
   let up = false;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) break;
-    try {
-      const probe = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1_500) });
-      if (probe.status < 500) { up = true; break; }
-    } catch {
-      await new Promise((r) => setTimeout(r, 800));
-    }
+    if (await probePort(port)) { up = true; break; }
+    await new Promise((r) => setTimeout(r, 800));
   }
   if (!up) {
-    res.status(504).json({ error: "dev server did not become ready in 40s", port });
+    const waitedMs = Date.now() - startedAt;
+    res.status(504).json({
+      error: "dev server did not become ready",
+      port,
+      waitedMs,
+      childExited: child.exitCode !== null,
+      childExitCode: child.exitCode,
+      injectedCommand: line,
+      stderr: stderrTail.trim(),
+      hint:
+        child.exitCode !== null
+          ? `The command exited by itself (code ${child.exitCode}) — read the stderr above and fix the actual cause; do NOT rewrite project files.`
+          : `The command is still running but never answered on port ${port} — check which port the tool actually bound (its stderr above may say), or stop it and restart with an explicit --port.`,
+    });
     return;
   }
   res.json({ ok: true, url: `http://localhost:${port}`, port });
@@ -1769,6 +1838,32 @@ function isWinMixin() {
   return process.platform === "win32";
 }
 
+/** Split a command string on top-level `;` separators (outside quotes).
+ *  cmd.exe does not treat `;` as a command separator, so a bash-style
+ *  `a; b; c` line reaches `a` as literal arguments — joining the parts
+ *  with cmd's `&` gives the run-in-sequence semantics the caller meant. */
+function splitSemicolonChain(line) {
+  const parts = [];
+  let current = "";
+  let quote = null;
+  for (const ch of line) {
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === ";") {
+      parts.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current.trim());
+  return parts.filter(Boolean);
+}
+
 app.post("/api/workbench/exec", async (req, res) => {
   const { root, command } = req.body ?? {};
   const timeoutMs = Math.min(300_000, Math.max(1_000, Number(req.body?.timeoutMs) || 120_000));
@@ -1793,8 +1888,15 @@ app.post("/api/workbench/exec", async (req, res) => {
     res.status(403).json({ error: "bad root" });
     return;
   }
+  // cmd.exe does not treat `;` as a command separator, so a bash-style
+  // `a; b; c` line gets glued into `a`'s arguments (live-observed:
+  // `curl http://localhost:5174/ ; echo; ls src` fetched five "URLs" and
+  // printed "000""000""000""000""000" with exit 6 — the agent read that
+  // as "server down" and started rewriting the project). Translate
+  // top-level `;` to cmd's `&`, quote-aware, before spawning.
+  const line = process.platform === "win32" ? splitSemicolonChain(command).join(" & ") : command;
   const shell = process.platform === "win32" ? "cmd.exe" : "/bin/bash";
-  const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command];
+  const shellArgs = process.platform === "win32" ? ["/d", "/s", "/c", line] : ["-lc", command];
   let child;
   try {
     child = spawn(shell, shellArgs, { cwd: safe, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
