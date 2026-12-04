@@ -1326,6 +1326,7 @@ async function streamAnthropicResponse(
   signal?: AbortSignal,
 ): Promise<{
   content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+  stopReason?: string;
 }> {
   const response = await fetch(route, {
     method: "POST",
@@ -1350,6 +1351,7 @@ async function streamAnthropicResponse(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let stopReason: string | undefined;
   const content: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }> = [];
   const toolPartials = new Map<number, { id: string; name: string; json: string }>();
   // Streamed tool inputs arrive as raw JSON fragments. Parsing happens
@@ -1379,7 +1381,7 @@ async function streamAnthropicResponse(
         type?: string;
         index?: number;
         content_block?: { type?: string; id?: string; name?: string };
-        delta?: { type?: string; text?: string; partial_json?: string };
+        delta?: { type?: string; text?: string; partial_json?: string; stop_reason?: string };
         error?: { message?: string };
       };
       try {
@@ -1412,14 +1414,21 @@ async function streamAnthropicResponse(
           if (partial) partial.json += ev.delta.partial_json ?? "";
         }
       }
+      if (ev.type === "message_delta") {
+        // The terminator event: carries the real stop_reason ("max_tokens"
+        // here meant a thinking model burned the WHOLE output budget and
+        // emitted zero visible content — without reading it, that failure
+        // was indistinguishable from a model that chose silence).
+        if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
+      }
       if (ev.type === "message_stop") {
         finalizeToolInputs();
-        return { content };
+        return { content, stopReason };
       }
     }
   }
   finalizeToolInputs();
-  return { content };
+  return { content, stopReason };
 }
 
 /** Parse a COMPLETE streamed tool-input JSON string (never a fragment). */
@@ -1638,7 +1647,7 @@ export async function runWorkbenchAiTurn({
         ? `${contextHeader}${contextHeader ? "---\n\n" : ""}${prompt}`
         : nudgedEmptyReply
           ? "Your previous reply was EMPTY — the user received nothing. Respond NOW: either call the next tools you need, or write your reply. Never return an empty response."
-          : "Act on the tool results above to advance the task. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the same language as the user's most recent ACTUAL message (not this instruction — classify it per the LANGUAGE GATE in your instructions: an English task gets an entirely English summary, a Banglish/Bengali task gets an entirely Bengali-script summary), and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.";
+          : `TASK REMINDER — the user's CURRENT request (this is the ONLY task you are working on; it overrides everything older in the transcript — never resume earlier finished flows such as previous test/QA passes unless this request explicitly asks for them):\n${clip(prompt, 1500)}\n\nAct on the tool results above to advance THIS task — nothing else. Call the next tools you need — or, if the task is fully complete and verified, reply with ONLY the final summary and no tool call. The summary is shown to the USER: write it as natural speech in the same language as the user's most recent ACTUAL message (not this instruction — classify it per the LANGUAGE GATE in your instructions: an English task gets an entirely English summary, a Banglish/Bengali task gets an entirely Bengali-script summary), and never echo bookkeeping notation (\"[tool results]\", \"[workspace_read_file] …\", \"(tool call turn)\") from the transcript.`;
     // The ORIGINAL prompt enters the ledger on the first turn — without
     // this, turn 2+ sees only "[tool results]" and the model loses the
     // task entirely (observed live: it asked "what should I build?" on a
@@ -1690,6 +1699,25 @@ export async function runWorkbenchAiTurn({
       // models weight the end of the prompt most, and the detailed rule
       // near the top alone let English prompts slip into Bengali replies
       // (observed live, 1-in-5). Classification happens per message.
+      // TASK FOCUS — the anti-drift gate. Live-observed failure it
+      // prevents: a user's NEW task (SQLite migration) was acknowledged
+      // and planned, then the model drifted back into re-running an
+      // earlier QA flow for 30+ tool turns while never doing the new
+      // work. New request = sole task; earlier flows stay retired.
+      // SERVICE DISCIPLINE — the anti-restart-loop gate. Live-observed
+      // failure it prevents: with the dev server ALREADY running, the
+      // model kept re-running "Starting the dev server" (each attempt
+      // hanging or 504ing for minutes) instead of probing once and
+      // moving on to the actual task.
+      "SERVICE DISCIPLINE — before starting ANY server (dev server, API server, database), probe it first: run curl -s -o /dev/null -w \"%{http_code}\" http://localhost:<PORT>/ . If it answers with ANY HTTP code (even 404/500), the service is ALREADY RUNNING — do not start it again, say so in one line and continue the task. Only start a service when the probe gets NO answer. A failed START attempt must be followed by a probe before a second attempt, never by an identical retry.",
+      // COMPLETION DISCIPLINE — the anti-premature-stop gate. Live-observed
+      // failure it prevents: the model finished one sub-step and ended its
+      // turn with "I can fix the rest — say the word", repeatedly asking
+      // permission for work the user had ALREADY ordered in the same
+      // message. Autonomy is the product: keep going until the whole
+      // ordered task is done, then report once.
+      "COMPLETION DISCIPLINE — when the user orders a multi-step task, EVERY step it names is pre-approved. Do NOT end your turn mid-task to ask whether you may continue, and do not offer \"say the word and I'll do X\" for anything the user already requested — just do it. End the turn ONLY when the whole ordered task is finished (or genuinely blocked with a specific question you cannot resolve yourself). The final message is ONE report covering the whole task.",
+      "TASK FOCUS — the user's most recent request is your ONLY task. When a new request arrives it REPLACES all earlier unfinished activity: do not re-run, re-verify, or continue any earlier flow (old test/QA passes, earlier builds) unless the new request explicitly asks for it. Finish exactly what was asked; when done, report on THAT task. If you notice yourself repeating work from an earlier phase, stop and re-read the user's latest message.",
       "LANGUAGE GATE — applies to EVERY reply, no exceptions:\n1. Look at the CURRENT user message only. All/mostly English words → the ENTIRE reply is in English. Romanized Bengali (Banglish) or Bengali script → the ENTIRE reply is in proper Bengali script (বাংলা লিপি), never romanized.\n2. One reply, one language — never mix scripts mid-reply. Code, file paths, commands and technical terms stay English in both cases.",
     ]
       .filter(Boolean)
@@ -1738,6 +1766,8 @@ export async function runWorkbenchAiTurn({
     // the client parses Anthropic SSE events (text deltas fire live).
     let payload: {
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+      stop_reason?: string;
+      stopReason?: string;
     };
     try {
       payload = streaming
@@ -1765,6 +1795,7 @@ export async function runWorkbenchAiTurn({
             }
             return (await response.json()) as {
               content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+              stop_reason?: string;
             };
           })();
     } catch (error) {
@@ -1777,6 +1808,9 @@ export async function runWorkbenchAiTurn({
       return { text: message, history: newLedger, toolCalls, thoughts };
     }
     const content = payload.content ?? [];
+    // Non-streaming JSON carries `stop_reason`; streaming surfaces it as
+    // `stopReason` from the message_delta terminator (see the parser).
+    const stopReason = payload.stop_reason ?? payload.stopReason;
     const textBlocks = content.filter((c) => c.type === "text").map((c) => c.text ?? "");
     const toolUses = content.filter(
       (c): c is { type: "tool_use"; id: string; name: string; input: Record<string, unknown> } =>
@@ -1791,7 +1825,18 @@ export async function runWorkbenchAiTurn({
         nudgedEmptyReply = true;
         continue;
       }
-      // Pure text turn — the conversation is done.
+      // Pure text turn — the conversation is done. A max_tokens stop with
+      // nothing visible means the model burned the ENTIRE output budget
+      // reasoning (live-observed: 64k chars of a single thinking block,
+      // stop max_tokens) — say THAT instead of the cryptic "(no response)".
+      if (!lastText && stopReason === "max_tokens") {
+        return {
+          text: "The model spent its entire output budget on internal reasoning and produced no visible reply. The gateway now caps the thinking budget, so this should be rare — re-send the message to retry.",
+          history: newLedger,
+          toolCalls,
+          thoughts,
+        };
+      }
       return { text: lastText || "(no response)", history: newLedger, toolCalls, thoughts };
     }
     if (lastText) thoughts.push(lastText);

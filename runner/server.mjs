@@ -1686,6 +1686,23 @@ app.post("/api/devserver/start", async (req, res) => {
     res.json({ ok: true, url: `http://localhost:${port}`, reused: true });
     return;
   }
+  // Probe BEFORE spawning: a server can already own this port without
+  // this runner knowing — started by a previous runner instance (its
+  // devServers map died with it), by an exec'd background command, or by
+  // the user's own terminal. Live-observed loop: runner restart wiped the
+  // map → start spawned a second vite → --strictPort exited → readiness
+  // poll burned 40s → 504 → the chat agent concluded "no server" and
+  // retried forever. A port that already answers HTTP IS the goal —
+  // report success instead of fighting it.
+  try {
+    const probe = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1_500) });
+    if (probe.status < 500) {
+      res.json({ ok: true, url: `http://localhost:${port}`, port, reused: true, alreadyRunning: true });
+      return;
+    }
+  } catch {
+    /* nothing on the port — spawn below */
+  }
   const isWin = process.platform === "win32";
   const full = `${command} -- --port ${port}`.replace("-- --port", "--port").replace("--  --port", "--port");
   const line = /--port/.test(command) ? command : full;
@@ -1798,14 +1815,36 @@ app.post("/api/workbench/exec", async (req, res) => {
     else truncated = true;
   });
   const timer = setTimeout(() => {
-    try { child.kill(); } catch { /* already gone */ }
+    // Tree-kill, not just child.kill(): the shell dying does NOT close
+    // the stdio pipes a backgrounded grandchild keeps inheriting
+    // (live-observed: `nohup node server & …` kept "close" from ever
+    // firing, so the exec response hung forever past its own timeout
+    // and the chat agent showed "Thinking…" indefinitely). Kill the
+    // whole process tree on Windows (taskkill /T); SIGKILL the group
+    // elsewhere, then force the pipes shut as a belt-and-braces.
+    try {
+      if (process.platform === "win32" && child.pid) {
+        spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } else {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      }
+    } catch { /* already gone */ }
+    try { child.stdout?.destroy(); } catch { /* noop */ }
+    try { child.stderr?.destroy(); } catch { /* noop */ }
   }, timeoutMs);
   const done = new Promise((resolve) => {
     child.on("close", (code) => resolve(code));
     child.on("error", () => resolve(null));
   });
-  const code = await done;
+  // Absolute ceiling: even if a grandchild still holds the pipes past
+  // the tree-kill (race), resolve anyway — a late response beats a
+  // hung one, and the agent must never wait past timeout + grace.
+  const timedDone = await Promise.race([
+    done,
+    new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs + 5_000)),
+  ]);
   clearTimeout(timer);
+  const code = timedDone;
   res.json({ code, stdout, stderr, timedOut: code === null, truncated });
 });
 

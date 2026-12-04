@@ -533,7 +533,7 @@ function aiChatProxy(_env) {
         configureServer: function (server) {
             var _this = this;
             server.middlewares.use("/api/ai/chat", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var headerValue, providerId, cfg, provider, abort, disconnected, chunks, chunk, e_1_1, raw, parsed, userText, systemPrompt, tools, rawToolChoice, toolChoice, history_1, response, err_1;
+                var headerValue, providerId, cfg, provider, abort, disconnected, chunks, chunk, e_1_1, raw, parsed, userText, systemPrompt, tools, rawToolChoice, toolChoice, thinkingBound, makeBody, doChat, isThinkingRejection, runTurn, history_1, response, err_1;
                 var _a, req_1, req_1_1;
                 var _b, e_1, _c, _d;
                 return __generator(this, function (_e) {
@@ -549,6 +549,13 @@ function aiChatProxy(_env) {
                                 var v = req.headers[name];
                                 return typeof v === "string" ? v.trim() : "";
                             };
+                            // Middleware revision marker — tells a running page (and the
+                            // developer) whether the config change that shaped the upstream
+                            // request is actually live, no server-log access required.
+                            // MIRRORED from vite.config.ts — this compiled file shadows the
+                            // .ts for the Vite dev server (Vite resolves vite.config.js
+                            // FIRST), so both files must carry the same middleware changes.
+                            res.setHeader("x-ai-proxy-rev", "thinking-disabled-1");
                             providerId = headerValue("x-ai-chat-provider") || "anthropic";
                             cfg = {
                                 url: headerValue("x-ai-gateway-url"),
@@ -639,18 +646,53 @@ function aiChatProxy(_env) {
                                     content: m.content.slice(0, 2000),
                                 }); })
                                 : [];
-                            if (!((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true)) return [3 /*break*/, 15];
-                            return [4 /*yield*/, provider.streamChat(cfg, __assign(__assign(__assign({ model: cfg.model, max_tokens: 16384, system: systemPrompt, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [{ role: "user", content: userText }], false)) }, (tools ? { tools: tools } : {})), (toolChoice ? { tool_choice: toolChoice } : {})), { stream: true }), res, abort.signal)];
-                        case 14:
-                            _e.sent();
-                            return [2 /*return*/];
-                        case 15: return [4 /*yield*/, provider.sendChat(cfg, __assign(__assign({ model: cfg.model, 
+                            // Thinking directive — MIRRORED from vite.config.ts: this
+                            // gateway (Anthropic-compat, GLM) IGNORES budget_tokens —
+                            // a "enabled"+6144 request still burned all 16384 output
+                            // tokens on one thinking block (stop_reason:max_tokens,
+                            // zero visible content, "(no response)" after 3-6
+                            // minutes). Ask for thinking DISABLED instead; if the
+                            // upstream rejects the unknown shape, runTurn retries
+                            // ONCE without the field so chat keeps working either way.
+                            thinkingBound = !toolChoice || toolChoice.type === "auto"
+                                ? { type: "disabled" }
+                                : undefined;
+                            makeBody = function (withThinking) {
+                                return __assign(__assign(__assign(__assign({ model: cfg.model,
                                 // 16384 — reasoning models (MiniMax-M3) spend thousands of
                                 // tokens thinking before any content; 4096 truncated them
                                 // mid-thought, returning content:null with stop max_tokens.
-                                max_tokens: 16384, system: systemPrompt, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [{ role: "user", content: userText }], false)) }, (tools ? { tools: tools } : {})), (toolChoice ? { tool_choice: toolChoice } : {})), abort.signal)];
-                        case 16:
+                                max_tokens: 16384, system: systemPrompt, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [{ role: "user", content: userText }], false)) }, (tools ? { tools: tools } : {})), (toolChoice ? { tool_choice: toolChoice } : {})), (withThinking && thinkingBound ? { thinking: thinkingBound } : {})));
+                            };
+                            doChat = function (body) {
+                                if ((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true) {
+                                    return provider.streamChat(cfg, __assign(__assign({}, body), { stream: true }), res, abort.signal);
+                                }
+                                return provider.sendChat(cfg, body, abort.signal);
+                            };
+                            // Lenient gateways accept `thinking` and ignore it; strict
+                            // ones 400 on the unknown shape — the Anthropic provider
+                            // embeds "upstream_400: …thinking…" in that error.
+                            isThinkingRejection = function (err) {
+                                return err instanceof Error &&
+                                    /upstream_400/i.test(err.message) &&
+                                    /thinking/i.test(err.message);
+                            };
+                            runTurn = function (withThinking) {
+                                return doChat(makeBody(withThinking)).catch(function (err) {
+                                    if (!isThinkingRejection(err)) {
+                                        throw err;
+                                    }
+                                    return doChat(makeBody(false));
+                                });
+                            };
+                            return [4 /*yield*/, runTurn(true)];
+                        case 14:
                             response = _e.sent();
+                            if ((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true) {
+                                // streamChat already wrote the SSE stream to res.
+                                return [2 /*return*/];
+                            }
                             if (disconnected || abort.signal.aborted) {
                                 // Browser went away mid-call; nothing to send back.
                                 res.end();

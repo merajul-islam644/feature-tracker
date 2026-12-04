@@ -184,6 +184,18 @@ export function Workbench({ project, variant = "tests" }: {
     for (const proposal of aiProposals) {
       await ws.saveFileContent(proposal.path, proposal.content);
     }
+    // Reveal the freshly written files instantly: expand every parent
+    // folder of the accepted paths — the files DID land on disk but
+    // stayed invisible inside collapsed parents (live-observed on a
+    // full app build: the sidebar kept showing an empty folder).
+    const parents = new Set<string>();
+    for (const proposal of aiProposals) {
+      const segments = proposal.path.split("/");
+      for (let i = 1; i < segments.length; i++) parents.add(segments.slice(0, i).join("/"));
+    }
+    if (parents.size > 0) {
+      workbenchStore.setExpanded([...workbenchStore.getState().expanded, ...parents]);
+    }
     workbenchStore.clearAiProposals();
     setAiReviewOpen(false);
     setAiReviewIndex(0);

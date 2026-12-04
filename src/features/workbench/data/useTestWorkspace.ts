@@ -1426,6 +1426,12 @@ export function useTestWorkspace(project: Project) {
   async function saveFileContent(path: string, content: string): Promise<void> {
     if (!path) return;
     setContent(path, content);
+    // A write to a path the tree has never seen — the AI-proposal flow
+    // saving a brand-new file — must ALSO enter `paths`. It used to touch
+    // only `contents`, so the Explorer kept showing the folder as empty
+    // and the status bar stayed at "0 files" even though the write had
+    // landed on disk (live-observed on a full app build).
+    setPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
     await persistFile(path, true, content);
   }
 
