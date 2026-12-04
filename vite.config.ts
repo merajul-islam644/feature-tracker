@@ -44,6 +44,9 @@ type AnthropicRequestBody = {
     description?: string;
     input_schema: Record<string, unknown>;
   }>;
+  /** Extended-thinking directive for Anthropic gateways. OpenAI gateways
+   *  never see it — toOpenAiRequest copies only its known fields. */
+  thinking?: { type: "enabled"; budget_tokens: number } | { type: "disabled" };
 };
 
 // Wire shape we return to the client — exactly what the workbench AI
@@ -528,6 +531,10 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
           const v = req.headers[name];
           return typeof v === "string" ? v.trim() : "";
         };
+        // Middleware revision marker — tells a running page (and the
+        // developer) whether the config change that shaped the upstream
+        // request is actually live, no server-log access required.
+        res.setHeader("x-ai-proxy-rev", "thinking-disabled-1");
         // Provider id defaults to "anthropic" — rows saved before the
         // provider column existed (no header, no `provider` field) keep
         // routing through Anthropic until the user opens Settings.
@@ -627,42 +634,71 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
           // gateways are relayed byte-for-byte, OpenAI gateways are
           // translated live (see each provider's streamChat). The client
           // parses the SSE events itself — one wire shape downstream.
+          // Thinking bound — MIRRORED to vite.config.js (that compiled file
+          // shadows the .ts for the Vite dev server). Live evidence: this
+          // gateway (Anthropic-compat, GLM) IGNORES budget_tokens — a
+          // "enabled"+6144 request still burned all 16384 output tokens on
+          // one thinking block (stop_reason:max_tokens, zero visible
+          // content, "(no response)" after 3-6 minutes). Ask for thinking
+          // DISABLED instead; if the upstream rejects the unknown shape,
+          // the catch below retries once without the field so chat keeps
+          // working either way.
+          const thinkingBound =
+            !toolChoice || toolChoice.type === "auto"
+              ? { type: "disabled" as const }
+              : undefined;
+          // Request builder — one shape for both transport modes; the
+          // thinking-retry below re-calls it with the field stripped.
+          const makeBody = (withThinking: boolean) => ({
+            model: cfg.model,
+            // 16384 — reasoning models (MiniMax-M3) spend thousands of
+            // tokens thinking before any content; 4096 truncated them
+            // mid-thought, returning content:null with stop max_tokens.
+            max_tokens: 16384,
+            system: systemPrompt,
+            messages: normalizeTurns([...history, { role: "user", content: userText }]),
+            ...(tools ? { tools } : {}),
+            ...(toolChoice ? { tool_choice: toolChoice } : {}),
+            ...(withThinking && thinkingBound ? { thinking: thinkingBound } : {}),
+          });
+          // Lenient gateways accept the `thinking` field and ignore it;
+          // strict ones 400 on the unknown shape. Distinguish by message —
+          // the Anthropic provider embeds "upstream_400: …thinking…" — and
+          // retry ONCE without the field so chat keeps working either way.
+          const isThinkingRejection = (err: unknown): boolean =>
+            err instanceof Error &&
+            /upstream_400/i.test(err.message) &&
+            /thinking/i.test(err.message);
           if (parsed?.stream === true) {
-            await provider.streamChat(
-              cfg,
-              {
-                model: cfg.model,
-                max_tokens: 16384,
-                system: systemPrompt,
-                messages: normalizeTurns([...history, { role: "user", content: userText }]),
-                ...(tools ? { tools } : {}),
-                ...(toolChoice ? { tool_choice: toolChoice } : {}),
-                stream: true,
-              },
-              res,
-              abort.signal,
-            );
+            try {
+              await provider.streamChat(
+                cfg,
+                { ...makeBody(true), stream: true },
+                res,
+                abort.signal,
+              );
+            } catch (err) {
+              if (!isThinkingRejection(err)) throw err;
+              await provider.streamChat(
+                cfg,
+                { ...makeBody(false), stream: true },
+                res,
+                abort.signal,
+              );
+            }
             return;
           }
 
           // Provider receives an Anthropic-format body; each provider
           // factory translates to its native wire (or passes through for
           // Anthropic) and returns Anthropic-format JSON.
-          const response = await provider.sendChat(
-            cfg,
-            {
-              model: cfg.model,
-              // 16384 — reasoning models (MiniMax-M3) spend thousands of
-              // tokens thinking before any content; 4096 truncated them
-              // mid-thought, returning content:null with stop max_tokens.
-              max_tokens: 16384,
-              system: systemPrompt,
-              messages: normalizeTurns([...history, { role: "user", content: userText }]),
-              ...(tools ? { tools } : {}),
-              ...(toolChoice ? { tool_choice: toolChoice } : {}),
-            },
-            abort.signal,
-          );
+          let response;
+          try {
+            response = await provider.sendChat(cfg, makeBody(true), abort.signal);
+          } catch (err) {
+            if (!isThinkingRejection(err)) throw err;
+            response = await provider.sendChat(cfg, makeBody(false), abort.signal);
+          }
           if (disconnected || abort.signal.aborted) {
             // Browser went away mid-call; nothing to send back.
             res.end();
