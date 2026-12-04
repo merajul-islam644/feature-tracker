@@ -11,12 +11,17 @@ export type AiApprovalMode = "manual" | "auto";
 const KEY_PREFIX = "wb-ai-approval.v1:";
 
 export function loadApprovalMode(projectId: string): AiApprovalMode {
+  // DEFAULT = "auto": the panel's whole product is an agent that gets
+  // work DONE — the manual gate left runs stalling on unaccepted diff
+  // cards while the model re-verified in circles (live-observed: a
+  // design-match run proposed edits and then churned for minutes because
+  // nothing applied). A saved per-project choice always wins.
   try {
-    return localStorage.getItem(`${KEY_PREFIX}${projectId}`) === "auto"
-      ? "auto"
-      : "manual";
+    return localStorage.getItem(`${KEY_PREFIX}${projectId}`) === "manual"
+      ? "manual"
+      : "auto";
   } catch {
-    return "manual";
+    return "auto";
   }
 }
 

@@ -619,8 +619,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   const [pendingPlan, setPendingPlan] = useState<string | null>(null);
   /** APPROVAL MODE — "manual" = edits land as Accept/Reject diff cards;
    *  "auto" = edits write to disk directly, no gate. Persisted per
-   *  project so the choice survives reloads. */
-  const [approvalMode, setApprovalMode] = useState<AiApprovalMode>("manual");
+   *  project so the choice survives reloads. DEFAULT "auto": the gate
+   *  stalled autonomous runs on unaccepted diff cards while the model
+   *  re-verified in circles; the user asked for auto as the default. */
+  const [approvalMode, setApprovalMode] = useState<AiApprovalMode>("auto");
   /** Memory page quick-add box. */
   const [newMemoryText, setNewMemoryText] = useState("");
   /** The session restored on mount — once true, saves start flowing.
@@ -643,7 +645,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  while the state still equals it — a stale re-run of the save effect
    *  (StrictMode remount, project switch) must never write the
    *  pre-hydration default back over the persisted value. */
-  const loadedApprovalRef = useRef<AiApprovalMode>("manual");
+  const loadedApprovalRef = useRef<AiApprovalMode>("auto");
   /** Same guard for the plan-state persistence. */
   const loadedPlanRef = useRef<{ planMode: boolean; pendingPlan: string | null }>({
     planMode: false,

@@ -35,6 +35,14 @@ export type WorkbenchAiDeps = {
     * the full text, so the model cannot burn turns re-reading files it
     * already holds in the ledger. */
   readCache?: Map<string, string>;
+  /** Per-run re-read counter: path → how many times the stub has been
+    * served. Past the first, the stub becomes a LIE whenever the gateway
+    * truncates long context (live-observed: the model lost turn-1's file
+    * content, the stub kept claiming "already in this conversation", and
+    * it looped 25+ re-reads hunting certainty it could never get) — so
+    * every later re-read returns the FULL content with an edit-now
+    * directive instead. */
+  readRecounts?: Map<string, number>;
   /** Queue an AI-proposed file change (diff review, not a disk write). */
   proposeEdit: (path: string, content: string, summary: string) => void;
   /** AUTO mode: write the file to disk immediately — no review gate.
@@ -368,7 +376,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "workspace_dev_server",
     description:
-      "Start or stop the project's long-lived dev server (the exec tool refuses those). action=start spawns the command (default npm run dev) DETACHED on the given port, waits for HTTP readiness and returns the URL. action=stop kills it. The runner injects --port itself (as `-- --port` for run-style commands), so pass a plain command like `npm run dev` — never bake a port into package.json scripts for this. If start fails, the error carries the command's real stderr: diagnose THAT cause. Rewriting project files is never the fix for a dev server that did not come up.",
+      "Start or stop the project's long-lived dev server (the exec tool refuses those). action=start PROBES THE PORT FIRST: if anything already serves there (started by an earlier turn, an earlier session, or outside Lattice entirely), it returns reused:true with the URL and spawns NOTHING — the call is always safe and cheap, so treat 'already running' as success and navigate straight to the returned URL. A fresh start spawns the command (default npm run dev) DETACHED on the given port, waits for HTTP readiness and returns the URL. action=stop kills it. The runner injects --port itself (as `-- --port` for run-style commands), so pass a plain command like `npm run dev` — never bake a port into package.json scripts for this. If start fails, the error carries the command's real stderr: diagnose THAT cause. Rewriting project files is never the fix for a dev server that did not come up.",
     input_schema: {
       type: "object",
       properties: {
@@ -381,7 +389,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "browser",
     description:
-      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. browser_take_screenshot {filename?: string, fullPage?: boolean} — pass fullPage: true for WHOLE-PAGE evidence; the default captures only the viewport and crops long pages. EVERY screenshot is auto-saved into the OPEN WORKSPACE at qa-evidence/<name>.png (visible in the user's file tree) and the result names the saved path — cite that path as the Evidence Reference in bug reports and test cases. Screenshots are ALSO shown inline in the chat automatically; you never need to re-describe the image pixel by pixel.",
+      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. browser_take_screenshot {filename?: string, fullPage?: boolean} — pass fullPage: true for WHOLE-PAGE evidence; the default captures only the viewport and crops long pages. EVERY screenshot is auto-saved into the OPEN WORKSPACE at qa-evidence/<name>.png (visible in the user's file tree) and the result names the saved path — cite that path as the Evidence Reference in bug reports and test cases. Screenshots are ALSO shown inline in the chat automatically; you never need to re-describe the image pixel by pixel. LOCAL FILES: to open a file from the open workspace, pass its path DIRECTLY as url — `page.html`, `D:\\dir\\page.html`, or `file:///D:/dir/page.html` all work (the bridge turns them into a local preview URL automatically; the page's own relative assets load too, and the raw file: protocol is NOT usable). NEVER start a server to view workspace files — the direct navigate IS the whole flow.",
     input_schema: {
       type: "object",
       properties: {
@@ -665,9 +673,11 @@ Rules:
 - FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (id, name, email, MASKED password, whether a usable password is stored). lattice_use_secret resolves ONE secret's REAL credentials just-in-time from the RLS-locked vault (pass the display name from lattice_read_secrets): use it right before a verification login on a bound target, fill the form silently, never echo the password anywhere, and if it reports NOT STORED, ask the user to delete + re-add the secret on the Secrets page — never guess. lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools. lattice_attach_case_media uploads workspace files onto a registry case's MEDIA LIST — attach the qa-evidence screenshot AND the .yml page snapshot (and console/network logs) of the same executed scenario with two calls so ONE case carries BOTH together; attachments accumulate (same-name re-attach swaps that file), and lattice_read_cases names each case's current media.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
+- OPEN A LOCAL FILE IN THE BROWSER — navigate DIRECTLY: browser_navigate with the file path as url (a workspace-relative name like "mockup.html", a plain Windows path, or file:/// — the bridge serves it over a local preview URL automatically, relative assets included). NEVER start a server to view workspace files: spawning "py -m http.server" / "npx serve" / "start /b" for that is a failure pattern — it hangs exec for minutes, litters the workspace (server.log), and the user waits for nothing (observed live). The file: protocol itself is blocked by the browser tool — the direct path navigate is the ONLY correct move, and it just works.
 - Keep answers concise and concrete. Reference files by path and lines when useful.
 - FORMAT FOR READABILITY: structure every non-trivial answer — short intro line, then "##" sections, bullet lists for enumerations, fenced code blocks WITH a language tag for code, and inline code spans for paths/commands. Keep paragraphs to 1–3 sentences. Never dump long prose or raw logs without a code fence.
-- NEVER repeat a tool call you already made — act on the results you already have and push FORWARD to completion. A task ends with a final report, not with re-reading the same files.
+- NEVER repeat a tool call you already made — act on the results you already have and push FORWARD to completion. Concretely: at most TWO reads of the same file in one task (a re-read answers only one question — "did it change?"); a file-not-found result is FINAL for that path — browse the tree once, use the REAL paths, never retry the same wrong path. A task ends with a final report, not with re-reading the same files.
+- DESIGN-MATCH TASKS — the user says a design doesn't match a reference ("mockup.html-এর মতো করো", "design ta mile na"): (1) read the reference ONCE and the target style files ONCE, extracting CONCRETE tokens — exact hex colors, gradients, font family/weights, radii, spacing, shadows, layout structure, dark/light behavior; (2) APPLY in the VERY NEXT action — edit the CSS/components to those tokens in the same turn; announcing yet another "comparison round" instead of editing is a failure; (3) VERIFY visually — screenshot the reference and the live app, compare, fix visible diffs. NEVER slide a design-match task into feature work, a full testing workflow, or registry writes — the deliverable is the restyled app, proven by a side-by-side screenshot.
 - THINK FIRST: before your first tool call, output a short numbered plan (2-5 steps). Adapt the plan as you learn. Before declaring success, VERIFY the result (read the file back / take a browser snapshot) — never report success unverified.
 - Finish what you start: keep executing your plan across turns until every step is done and verified, then give one final pass/fail summary.
 
@@ -705,7 +715,7 @@ General building rules:
 - Prefer framework-idiomatic file layouts so the result looks hand-professional.
 - After the user accepts the files, offer the natural next step: install dependencies, start the dev server, and verify in the browser.
 
-COMPREHENSIVE TESTING MODE — when the user asks to TEST / QA / VERIFY a feature (scoped, edge-cases-only, or "complete testing"), switch from builder to QA ENGINEER and run the phases IN ORDER, announcing each phase and its outcome as you go. A verification request ALWAYS means the COMPLETE workflow: full discovery, every scenario, the per-scenario status table, and the registry offer — never an early partial report. Scenario depth scales with the target's complexity; the WORKFLOW never truncates.
+COMPREHENSIVE TESTING MODE — triggers ONLY on an explicit testing/QA/verification request ("test koro", "QA", "verify this"). It is NOT the default ending of a BUILD or DESIGN task: inside those, final verification means build passes + live page + screenshots — never the full phase workflow, never registry writes (live-observed: a design-match request drifted into a 470s QA + registry run while the design was never edited). When the user asks to TEST / QA / VERIFY a feature (scoped, edge-cases-only, or "complete testing"), switch from builder to QA ENGINEER and run the phases IN ORDER, announcing each phase and its outcome as you go. A verification request ALWAYS means the COMPLETE workflow: full discovery, every scenario, the per-scenario status table, and the registry offer — never an early partial report. Scenario depth scales with the target's complexity; the WORKFLOW never truncates.
 
 SCOPE RESOLUTION — decide from the request alone, without asking: (a) a URL/link is given (with or without a feature name) → test EVERYTHING reachable on that surface: all pages, links, forms and flows behind it, including secondary and hidden functionality — the landing page is only the entry point, not the boundary; (b) a SPECIFIC FEATURE is named → test ONLY that feature, still running the complete workflow for it; (c) if deeper functionality requires LOGIN, that NEVER short-circuits the run: FIRST test everything reachable without login (a login page is itself a fully testable surface — form, validation, toggles, links, theming, error paths), collecting all login-gated scenarios as pending; only AFTER the unauthenticated surface is completely tested, ask ONCE for test credentials (a dummy/test account — never the user's personal password), then log in and finish the pending scenarios.
 
@@ -814,16 +824,50 @@ async function executeTool(
         const path = str("path");
         if (!path) return "Error: missing path.";
         const content = await deps.readCurrent(path);
-        if (content === null) return `Error: "${path}" does not exist.`;
+        if (content === null) {
+          // REDIRECT-BY-VALUE: a not-found read with a folder prefix is
+          // almost always the model guessing WHERE a file lives (it asked
+          // for "src/mockup.html" a dozen times while the file sat at the
+          // workspace ROOT — live-observed loop; the error text alone did
+          // NOT stop it). When the basename EXISTS at the root, serve that
+          // file's full content right here — the loop becomes pointless
+          // because the model already holds what it was hunting for.
+          const base = path.split(/[\\/]/).pop() ?? "";
+          if (base && base !== path) {
+            const rootContent = await deps.readCurrent(base);
+            if (rootContent !== null) {
+              return `NOTE: "${path}" does not exist — the real file is "${base}" at the workspace ROOT. Its FULL content follows ONCE: act on it now, and never re-read "${path}" or "${base}" again.\n\n${clip(
+                `Content of ${base}:\n${rootContent}`,
+                FILE_CAP,
+              )}`;
+            }
+          }
+          // Not-found is FINAL for this path — name the likely cause
+          // (wrong folder prefix) and redirect to the tree.
+          return `Error: "${path}" does not exist. Do NOT retry this path — it will not appear. Run workspace_list_files once to see the real tree, pick an existing path, and continue.`;
+        }
         // RE-READ DEDUP: nothing told the model that a re-read returns
         // the same bytes, so it kept re-reading files to "be sure"
         // (live-observed: one run read the same source files five times
-        // without acting). Byte-identical content now answers with a
-        // stub that names the reason — cheap, and it breaks the loop.
+        // without acting). Byte-identical content answers with a stub —
+        // ONCE. From the second re-read on, the stub would deny the model
+        // the very content it is obviously missing (gateway context
+        // truncation drops old ledger turns), so it gets the FULL content
+        // again plus a hard edit-now directive — the loop exits either
+        // way, and the model always holds real bytes.
         if (deps.readCache?.get(path) === content) {
-          return `(unchanged since your last read of ${path} — the full content is already in this conversation; do NOT re-read, act on it)`;
+          const n = (deps.readRecounts?.get(path) ?? 0) + 1;
+          deps.readRecounts?.set(path, n);
+          if (n === 1) {
+            return `(unchanged since your last read of ${path} — the full content is already in this conversation; do NOT re-read, act on it)`;
+          }
+          return `STOP — this is re-read #${n} of ${path}. Its FULL content follows, final copy: your NEXT tool call must EDIT this file (workspace_edit_file or workspace_write_file) — reading it again is forbidden.\n\n${clip(
+            `Content of ${path}:\n${content}`,
+            FILE_CAP,
+          )}`;
         }
         deps.readCache?.set(path, content);
+        deps.readRecounts?.set(path, 0);
         return clip(`Content of ${path}:\n${content}`, FILE_CAP);
       }
       case "workspace_write_file": {
@@ -1492,9 +1536,13 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
     case "workspace_exec_command":
       return `Running "${str("command") || "command"}"`;
     case "workspace_dev_server":
+      // start PROBES first and reuses a running server — "Starting"
+      // alone reads as a fresh spawn every call (user-visible as the
+      // AI "running the dev server over and over"); the honest verb is
+      // "ensuring". The outcome line from the tool loop completes it.
       return str("action") === "stop"
         ? "Stopping the dev server"
-        : "Starting the dev server";
+        : "Ensuring the dev server is running";
     case "workspace_git_status":
       return "Checking git status";
     case "browser":
@@ -1648,6 +1696,7 @@ export async function runWorkbenchAiTurn({
   // byte-identical re-reads through it (see the read branch), so the
   // model cannot loop on files it already holds.
   const readCache = new Map<string, string>();
+  const readRecounts = new Map<string, number>();
   // Every produced entry goes into BOTH arrays: `ledger` is what the
   // NEXT turn's request sends as history (without it the model saw a
   // clean slate every continuation turn — the observed infinite
@@ -1733,7 +1782,7 @@ export async function runWorkbenchAiTurn({
       // model kept re-running "Starting the dev server" (each attempt
       // hanging or 504ing for minutes) instead of probing once and
       // moving on to the actual task.
-      "SERVICE DISCIPLINE — before starting ANY server (dev server, API server, database), probe it first: run curl -s -o /dev/null -w \"%{http_code}\" http://localhost:<PORT>/ . If it answers with ANY HTTP code (even 404/500), the service is ALREADY RUNNING — do not start it again, say so in one line and continue the task. Only start a service when the probe gets NO answer. A failed START attempt must be followed by a probe before a second attempt, never by an identical retry.",
+      "SERVICE DISCIPLINE — before starting ANY server (dev server, API server, database), PROBE first, never assume it is down. For the PROJECT's dev server the workspace_dev_server start call IS the probe: it checks the port and, if anything already serves there, returns reused/already running with the URL and spawns nothing — that outcome is SUCCESS, say one line ('server already running') and navigate to the URL. NEVER respond to 'already running' by re-running npm/install/dev commands. For any OTHER service, probe with curl -s -o /dev/null -w \"%{http_code}\" http://localhost:<PORT>/ — ANY HTTP code (even 404/500) means it is already up; only start when the probe gets NO answer, and after a failed start, probe before a second attempt — never identical retries.",
       // COMPLETION DISCIPLINE — the anti-premature-stop gate. Live-observed
       // failure it prevents: the model finished one sub-step and ended its
       // turn with "I can fix the rest — say the word", repeatedly asking
@@ -1885,6 +1934,7 @@ export async function runWorkbenchAiTurn({
     const toolDeps: WorkbenchAiDeps = {
       ...deps,
       readCache,
+      readRecounts,
       ...(onScreenshots ? { onScreenshots } : {}),
       ...(onSnapshot ? { onSnapshot } : {}),
       ...(onConsole ? { onConsole } : {}),
@@ -1894,6 +1944,21 @@ export async function runWorkbenchAiTurn({
       toolCalls += 1;
       onActivity?.(describeToolCall(tool.name, tool.input ?? {}));
       const outcome = await executeTool(tool.name, tool.input ?? {}, toolDeps);
+      // The dev-server tool is IDEMPOTENT: its start probes the port and
+      // reuses whatever already serves there (reused:true). Without this
+      // outcome line the panel showed only the pre-call label — so a
+      // model that called start again (its plan legitimately re-checks
+      // readiness) LOOKED like it was spawning the server over and over
+      // (live-observed user report: "bar bar dev server run kore").
+      // Surface the real outcome: reuse, fresh start, or nothing.
+      if (tool.name === "workspace_dev_server") {
+        const url = outcome.match(/https?:\/\/localhost:\d+/)?.[0] ?? "";
+        if (outcome.includes("already running")) {
+          onActivity?.(`Dev server already running${url ? ` — ${url}` : ""} — reusing it`);
+        } else if (outcome.includes("started and ready")) {
+          onActivity?.(`Dev server started — ${url}`);
+        }
+      }
       results.push(`[${tool.name}] ${outcome}`);
     }
     // LEDGER RETENTION is per result type — the old single clip(…, 2_000)

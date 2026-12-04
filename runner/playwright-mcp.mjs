@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const MCP_PACKAGE = "@playwright/mcp@0.0.82";
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -264,6 +265,86 @@ async function collectReferencedEvidence(text, evidenceDir) {
   return images;
 }
 
+/** Canonical browser URL from anything a chat model plausibly meant as a
+ *  local path. TWO problems this fixes, both live-observed:
+ *  1. The model writes Windows paths the way a human does —
+ *     `file://D:\MY PORTFOLIO\…\mockup.html` (two slashes, backslashes,
+ *     an unencoded space) is an INVALID URL, page.goto throws "Cannot
+ *     navigate to invalid URL".
+ *  2. Even the CANONICAL file:/// form is refused — @playwright/mcp
+ *     blocks the file: protocol outright ("Access to \"file:\" protocol
+ *     is blocked"), so the model concluded "file:// is broken" and
+ *     burned the session spawning Python static servers (hung exec,
+ *     server.log litter) to view ONE html file.
+ *  Fix: normalize the path, then — when a serveBase rides along (the
+ *  runner's guarded /workspace-file preview route) — map it onto that
+ *  route as a loopback http URL. The absolute path BECOMES the URL
+ *  path, so the page's own relative assets (./style.css) resolve
+ *  against the same route without any help. No serveBase (bare runner
+ *  consumers) → canonical file:/// stays, and the tool's honest error
+ *  survives. Accepted inputs:
+ *    file:///D:/dir/page.html            (already canonical — re-encoded safely)
+ *    file://D:\dir\page.html             (two slashes, backslashes)
+ *    file://localhost/D:/dir/page.html   (host form)
+ *    D:\dir\page.html  D:/dir/page.html  (bare absolute path, no scheme)
+ *    page.html  ./dir/page.html          (relative — resolved against the
+ *                                         open workspace root, opts.root)
+ *  Non-file schemes (http/https/about/data/blob/chrome…) pass through
+ *  untouched; an unresolvable input is returned as-is. POSIX absolute
+ *  paths work too — pathToFileURL resolves per the RUNNING platform. */
+export function normalizeBrowserUrl(raw, opts = {}) {
+  const input = String(raw ?? "").trim();
+  if (!input) return input;
+  const root = opts?.root;
+  const serveBase = opts?.serveBase;
+  let p = input;
+  if (/^file:/i.test(p)) {
+    p = p.replace(/^file:/i, "");
+    if (p.startsWith("//")) {
+      p = p.slice(2);
+      if (/^localhost(?=\/)/i.test(p)) p = p.slice("localhost".length);
+      // file:///D:/x — one extra slash before a drive letter only
+      if (/^\/[a-zA-Z]:[\\/]/.test(p)) p = p.slice(1);
+    }
+    // An already-percent-encoded input must not double-encode (%20 → %2520)
+    try { p = decodeURIComponent(p); } catch { /* malformed % — keep raw */ }
+  } else {
+    // A single letter before the colon is a DRIVE (D:\…), not a scheme —
+    // only multi-letter schemes (http:, https:, about:, …) pass through.
+    const scheme = p.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (scheme && scheme[1].length > 1) return input;
+  }
+  // A fragment/query the model appended to the FILE path ("page.html#team")
+  // belongs on the FINAL url, never inside it — split it off first,
+  // re-append after the path is mapped.
+  let suffix = "";
+  const at = p.search(/[?#]/);
+  if (at !== -1) {
+    suffix = p.slice(at);
+    p = p.slice(0, at);
+  }
+  p = p.replace(/\\/g, "/");
+  const absolute =
+    /^[a-zA-Z]:\//.test(p) || p.startsWith("/")
+      ? p
+      : root && String(root).trim()
+        ? join(String(root), p)
+        : null;
+  if (!absolute) return input;
+  if (serveBase && String(serveBase).trim()) {
+    // Keep ":" (drive) readable, encode everything that could otherwise
+    // change URL meaning (# ? & % and spaces); empties preserved so a
+    // POSIX leading slash survives segment encoding.
+    const urlPath = absolute
+      .replace(/\\/g, "/")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg).replace(/%3A/gi, ":"))
+      .join("/");
+    return `${serveBase}/${urlPath}${suffix}`;
+  }
+  return `${pathToFileURL(absolute).href}${suffix}`;
+}
+
 export async function callPlaywrightTool(name, args, opts = {}) {
   const evidenceDir = opts.evidenceDir ?? join(process.cwd(), "qa-evidence");
   return enqueueTool(async () => {
@@ -288,6 +369,17 @@ export async function callPlaywrightTool(name, args, opts = {}) {
     // result: the panel's network bubble rendered empty (live-observed).
     if (name === "browser_network_requests" && callArgs.static !== true) {
       callArgs = { ...callArgs, static: true };
+    }
+    // Local-file navigation: normalize whatever the model passed as url
+    // (see normalizeBrowserUrl — Windows-style paths and relatives are
+    // invalid URLs as-written). Applies to browser_navigate and to
+    // browser_tabs opening a NEW tab with a url.
+    if (
+      (name === "browser_navigate" || (name === "browser_tabs" && callArgs?.action === "new")) &&
+      typeof callArgs?.url === "string" &&
+      callArgs.url.trim()
+    ) {
+      callArgs = { ...callArgs, url: normalizeBrowserUrl(callArgs.url, { root: opts.root, serveBase: opts.serveBase }) };
     }
     const res = await request(
       "tools/call",
