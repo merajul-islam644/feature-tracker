@@ -1435,11 +1435,13 @@ app.post("/api/workbench/read", async (req, res) => {
   }
 });
 
-// Raw binary read for IMAGES ONLY (screenshots the chat panel renders
-// inline). /api/workbench/read is utf8-only, so an <img> had no way to
-// get bytes — this returns base64 + mime, restricted to image
-// extensions so it can never become a general binary-exfil route
-// (source archives, .env snapshots, executables all 415 here).
+// Raw binary read for IMAGES (screenshots the chat panel renders
+// inline) and TEXT evidence (.yml page snapshots, console/network .log
+// files — the test-case media attach uploads them). /api/workbench/read
+// is utf8-only, so an <img> had no way to get bytes — this returns
+// base64 + mime, restricted to image/text extensions so it can never
+// become a general binary-exfil route (source archives, .env snapshots,
+// executables all 415 here).
 const RAW_IMAGE_MIME = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -1449,6 +1451,14 @@ const RAW_IMAGE_MIME = {
   ".bmp": "image/bmp",
   ".svg": "image/svg+xml",
 };
+const RAW_TEXT_MIME = {
+  ".yml": "text/plain",
+  ".yaml": "text/plain",
+  ".log": "text/plain",
+  ".txt": "text/plain",
+  ".md": "text/plain",
+  ".json": "application/json",
+};
 const RAW_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 
 app.post("/api/workbench/raw", async (req, res) => {
@@ -1457,9 +1467,10 @@ app.post("/api/workbench/raw", async (req, res) => {
     res.status(400).json({ error: "root and path are required" });
     return;
   }
-  const mime = RAW_IMAGE_MIME[path.extname(target).toLowerCase()];
+  const ext = path.extname(target).toLowerCase();
+  const mime = RAW_IMAGE_MIME[ext] ?? RAW_TEXT_MIME[ext];
   if (!mime) {
-    res.status(415).json({ error: "only image files can be read raw" });
+    res.status(415).json({ error: "only image or text files can be read raw" });
     return;
   }
   const safe = safeResolveUserFolder(root, target);
@@ -1474,7 +1485,7 @@ app.post("/api/workbench/raw", async (req, res) => {
       return;
     }
     if (info.size > RAW_IMAGE_MAX_BYTES) {
-      res.status(413).json({ error: `image too large (max ${RAW_IMAGE_MAX_BYTES} bytes)` });
+      res.status(413).json({ error: `file too large (max ${RAW_IMAGE_MAX_BYTES} bytes)` });
       return;
     }
     const buffer = await readFile(safe);

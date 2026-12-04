@@ -251,6 +251,15 @@ export const localFolder = {
     return this.readRawImage(opts);
   },
 
+  /** Raw bytes of one workspace file (base64 + mime) — the general form
+   *  of readRawImage. The same route now serves TEXT evidence too
+   *  (qa-evidence page snapshots .yml, console/network .log) alongside
+   *  images, under one guarded extension allowlist; same null-on-404
+   *  contract for a capture deleted between save and read. */
+  async readRawFile(opts: { root: string; path: string }): Promise<{ mime: string; content: string } | null> {
+    return this.readRawImage(opts);
+  },
+
   /** Playwright MCP connection status (for the /mcp slash command). */
   async playwrightStatus(): Promise<{ connected: boolean; package: string }> {
     return postJson("/playwright/status", {});

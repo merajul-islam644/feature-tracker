@@ -62,9 +62,10 @@ import {
 } from "@/lib/blocks/files";
 import { cn } from "@/lib/utils";
 
-/** Media uploads: image/video only, provider-direct via the presigned
- *  URL — bytes never pass through the Blocks API host. */
-const MEDIA_ACCEPT = "image/*,video/*";
+/** Media uploads: image/video plus text evidence (.yml page snapshots,
+ *  console/network .log) — provider-direct via the presigned URL, bytes
+ *  never pass through the Blocks API host. */
+const MEDIA_ACCEPT = "image/*,video/*,.yml,.yaml,.log,.txt,.json,.md";
 const MEDIA_MAX_BYTES = 50 * 1024 * 1024;
 
 // Per-column placeholder copy shown inside an empty editable cell.
@@ -405,8 +406,13 @@ export function TestCaseSpreadsheet({
   // display name + storage fileId. The row keeps the required fields
   // (featureId / flowId / status / title) forward so the PATCH passes.
   const handleMediaUpload = (row: TestCase, file: File) => {
-    if (!/^(image|video)\//.test(file.type)) {
-      toast.error("Only image or video files can be attached.");
+    // Text evidence often arrives with an EMPTY File.type (browsers only
+    // know image/video mimes) — validate those by extension instead.
+    const isTextFile = /\.(ya?ml|log|txt|json|md)$/i.test(file.name);
+    if (!/^(image|video)\//.test(file.type) && !isTextFile) {
+      toast.error(
+        "Only image, video or text (yml/log/txt/json/md) files can be attached.",
+      );
       return;
     }
     if (file.size > MEDIA_MAX_BYTES) {
@@ -415,12 +421,23 @@ export function TestCaseSpreadsheet({
     }
     setUploadingMediaRowId(row.id);
     (async () => {
+      const contentType =
+        file.type || (isTextFile ? "text/plain" : "application/octet-stream");
       const { uploadUrl, fileId } = await presignUpload({
         fileName: file.name,
-        contentType: file.type,
+        contentType,
         tags: "test-case-media",
       });
-      await uploadToPresignedUrl(uploadUrl, file, file.type);
+      await uploadToPresignedUrl(uploadUrl, file, contentType);
+      // Multi-attach: same-name upload swaps that entry's file, a new
+      // name APPENDS — screenshots and snapshots collect on one row.
+      // The legacy first-attachment pair mirrors entry #0.
+      const attachments = [...row.mediaAttachments];
+      const next = attachments.some((a) => a.name === file.name)
+        ? attachments.map((a) =>
+            a.name === file.name ? { name: file.name, fileId } : a,
+          )
+        : [...attachments, { name: file.name, fileId }];
       updateCase.mutate(
         {
           id: row.id,
@@ -428,8 +445,9 @@ export function TestCaseSpreadsheet({
           flowId,
           status: row.status,
           title: row.title,
-          mediaName: file.name,
-          mediaFileId: fileId,
+          mediaName: next[0].name,
+          mediaFileId: next[0].fileId,
+          mediaAttachmentsJson: JSON.stringify(next),
         },
         {
           onSuccess: () => setSavedAt(Date.now()),
@@ -469,9 +487,8 @@ export function TestCaseSpreadsheet({
   } | null>(null);
   const mediaStageRef = useRef<HTMLDivElement>(null);
 
-  const openMediaPreview = (row: TestCase) => {
-    if (!row.mediaFileId) return;
-    setMediaPreview({ name: row.mediaName, fileId: row.mediaFileId });
+  const openMediaPreview = (attachment: { name: string; fileId: string }) => {
+    setMediaPreview({ name: attachment.name, fileId: attachment.fileId });
     setMediaPreviewUrl(null);
     setMediaPreviewError(false);
     setMediaZoom(null);
@@ -503,6 +520,11 @@ export function TestCaseSpreadsheet({
 
   const isVideoName = (name: string): boolean =>
     /\.(mp4|webm|mov|m4v|avi|mkv)$/i.test(name);
+
+  /** Text evidence (.yml page snapshots, console/network logs) — the
+   *  preview renders these in a plain iframe instead of img/video. */
+  const isTextName = (name: string): boolean =>
+    /\.(ya?ml|log|txt|json|md)$/i.test(name);
 
   /** Scale that fits the whole picture inside the stage (upscales small
    *  images — a 222px pic in a 700px stage is exactly the "too small to
@@ -645,57 +667,63 @@ export function TestCaseSpreadsheet({
             {mediaPreview?.name}
           </DialogTitle>
           <div className="flex shrink-0 items-center gap-1.5 border-b border-border px-3 py-1.5">
-            <button
-              aria-label="Zoom out"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border text-foreground hover:bg-accent"
-              disabled={!mediaPreviewUrl}
-              onClick={() =>
-                setMediaZoom((current) => {
-                  const base = current ?? mediaFitScale;
-                  return Math.max(0.05, Number((base * 0.8).toFixed(2)));
-                })
-              }
-              title="Zoom out"
-              type="button"
-            >
-              −
-            </button>
-            <span className="min-w-[52px] text-center text-xs text-muted-foreground">
-              {mediaZoom === null ? "Fill" : `${Math.round(mediaZoom * 100)}%`}
-            </span>
-            <button
-              aria-label="Zoom in"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border text-foreground hover:bg-accent"
-              disabled={!mediaPreviewUrl}
-              onClick={() =>
-                setMediaZoom((current) => {
-                  const base = current ?? mediaFitScale;
-                  return Math.min(6, Number((base * 1.25).toFixed(2)));
-                })
-              }
-              title="Zoom in"
-              type="button"
-            >
-              +
-            </button>
-            <button
-              className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
-              disabled={mediaZoom === 1}
-              onClick={() => setMediaZoom(1)}
-              title="Actual pixels"
-              type="button"
-            >
-              100%
-            </button>
-            <button
-              className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
-              disabled={mediaZoom === null}
-              onClick={() => setMediaZoom(null)}
-              title="Fill the stage"
-              type="button"
-            >
-              Fill
-            </button>
+            {/* Zoom controls drive the image stage only — text evidence
+                renders in an iframe and has nothing to zoom. */}
+            {!isTextName(mediaPreview?.name ?? "") && (
+              <>
+                <button
+                  aria-label="Zoom out"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border text-foreground hover:bg-accent"
+                  disabled={!mediaPreviewUrl}
+                  onClick={() =>
+                    setMediaZoom((current) => {
+                      const base = current ?? mediaFitScale;
+                      return Math.max(0.05, Number((base * 0.8).toFixed(2)));
+                    })
+                  }
+                  title="Zoom out"
+                  type="button"
+                >
+                  −
+                </button>
+                <span className="min-w-[52px] text-center text-xs text-muted-foreground">
+                  {mediaZoom === null ? "Fill" : `${Math.round(mediaZoom * 100)}%`}
+                </span>
+                <button
+                  aria-label="Zoom in"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border text-foreground hover:bg-accent"
+                  disabled={!mediaPreviewUrl}
+                  onClick={() =>
+                    setMediaZoom((current) => {
+                      const base = current ?? mediaFitScale;
+                      return Math.min(6, Number((base * 1.25).toFixed(2)));
+                    })
+                  }
+                  title="Zoom in"
+                  type="button"
+                >
+                  +
+                </button>
+                <button
+                  className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
+                  disabled={mediaZoom === 1}
+                  onClick={() => setMediaZoom(1)}
+                  title="Actual pixels"
+                  type="button"
+                >
+                  100%
+                </button>
+                <button
+                  className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
+                  disabled={mediaZoom === null}
+                  onClick={() => setMediaZoom(null)}
+                  title="Fill the stage"
+                  type="button"
+                >
+                  Fill
+                </button>
+              </>
+            )}
             <span className="ml-auto truncate text-xs text-muted-foreground">
               {mediaPreview?.name}
             </span>
@@ -712,6 +740,15 @@ export function TestCaseSpreadsheet({
               <Loader2
                 aria-hidden="true"
                 className="h-6 w-6 animate-spin text-muted-foreground"
+              />
+            ) : isTextName(mediaPreview?.name ?? "") ? (
+              // Signed-URL iframe — the browser renders plain text
+              // natively (no CORS-dependent fetch), full stage, theme
+              // background behind it.
+              <iframe
+                className="h-full w-full rounded-md border-0 bg-background"
+                src={mediaPreviewUrl}
+                title={mediaPreview?.name ?? "Media preview"}
               />
             ) : isVideoName(mediaPreview?.name ?? "") ? (
               <video
@@ -1065,7 +1102,7 @@ export function TestCaseSpreadsheet({
                         + provider-direct PUT. Read-only viewers see the
                         name + open link but no upload button. */}
                     <MediaCell
-                      onOpen={() => openMediaPreview(row)}
+                      onOpen={openMediaPreview}
                       onUpload={(file) => handleMediaUpload(row, file)}
                       readOnly={readOnly}
                       row={row}
@@ -1097,24 +1134,32 @@ function MediaCell({
   readOnly: boolean;
   uploading: boolean;
   onUpload: (file: File) => void;
-  onOpen: () => void;
+  onOpen: (attachment: { name: string; fileId: string }) => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  // Multi-attach: every attachment renders as its own chip and opens ITS
+  // OWN preview; the legacy single-pair rows surface through the parsed
+  // `mediaAttachments` list, so old data looks identical.
   return (
     <div className="flex items-center gap-1.5">
-      {row.mediaName ? (
-        <button
-          className="max-w-[170px] truncate text-left text-xs text-primary underline-offset-2 hover:underline"
-          disabled={uploading}
-          onClick={onOpen}
-          title={`${row.mediaName} — click to open`}
-          type="button"
-        >
-          {row.mediaName}
-        </button>
-      ) : (
-        <span className="text-xs text-muted-foreground">—</span>
-      )}
+      <div className="flex min-w-0 flex-col gap-0.5">
+        {row.mediaAttachments.length > 0 ? (
+          row.mediaAttachments.map((attachment) => (
+            <button
+              key={attachment.fileId}
+              className="max-w-[170px] truncate text-left text-xs text-primary underline-offset-2 hover:underline"
+              disabled={uploading}
+              onClick={() => onOpen(attachment)}
+              title={`${attachment.name} — click to open`}
+              type="button"
+            >
+              {attachment.name}
+            </button>
+          ))
+        ) : (
+          <span className="text-xs text-muted-foreground">—</span>
+        )}
+      </div>
       {!readOnly && (
         <>
           <input
@@ -1131,15 +1176,17 @@ function MediaCell({
           />
           <button
             aria-label={
-              row.mediaName ? "Replace media" : "Upload pic or video"
+              row.mediaAttachments.length > 0
+                ? "Add another attachment"
+                : "Upload pic, video or text"
             }
             className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border text-muted-foreground hover:bg-accent hover:text-foreground"
             disabled={uploading}
             onClick={() => inputRef.current?.click()}
             title={
-              row.mediaName
-                ? "Replace media (pic/video)"
-                : "Upload pic/video (max 50 MB)"
+              row.mediaAttachments.length > 0
+                ? "Add another attachment (pic/video/text)"
+                : "Upload pic/video/text (max 50 MB)"
             }
             type="button"
           >
