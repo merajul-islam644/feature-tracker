@@ -1632,7 +1632,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                       steps: c.steps,
                       expectedResult: c.expectedResult,
                       tags: c.tags,
-                      mediaName: c.mediaName,
+                      mediaNames: c.mediaAttachments.map((a) => a.name),
                     })),
                   };
                 }
@@ -1986,14 +1986,15 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                   return { title: row.title, flowName: found.flow.name };
                 }
               : undefined,
-            // Media attach — turns a saved qa-evidence screenshot into the
-            // case's REAL attachment: bytes read through the workspace seam,
+            // Media attach — turns a saved qa-evidence capture (screenshot
+            // png OR the page-snapshot .yml / console-network .log) into
+            // the case's REAL attachment: bytes read through the workspace,
             // uploaded provider-direct (presign → PUT, never through the
             // Blocks API host), then PATCHed as mediaName + mediaFileId —
             // the identical pipeline the sheet's paperclip uses, so the
-            // preview modal and download URL just work. ONE media per case
-            // (the registry's column shape): a second attach REPLACES, and
-            // `replaced` tells the model to say so.
+            // preview modal and download URL just work. MULTI-ATTACH: the
+            // case keeps a LIST — screenshot and page snapshot collect
+            // TOGETHER on one row; same-name re-attach swaps that entry.
             attachCaseMedia: projectQuery.data
               ? async (input) => {
                   const found = findFlow(input.featureName, input.flowName);
@@ -2010,7 +2011,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                       "No workspace folder is open — the evidence file lives in the open workspace. Open the folder (Explorer → Open Folder) and retry.",
                     );
                   }
-                  const raw = await localFolder.readRawImage({
+                  const raw = await localFolder.readRawFile({
                     root,
                     // Windows-style separators sometimes echo back from the
                     // model; the workspace seam speaks forward slashes only.
@@ -2032,6 +2033,18 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                     new Blob([base64ToBytes(raw.content)], { type: raw.mime }),
                     raw.mime,
                   );
+                  // MULTI-ATTACH: the case keeps a LIST of attachments —
+                  // screenshot AND page snapshot live TOGETHER. Same-name
+                  // re-attach swaps that entry's fileId; a new name is
+                  // appended. The legacy first-attachment pair mirrors
+                  // entry #0 so older readers stay correct.
+                  const attachments = [...row.mediaAttachments];
+                  const replaced = attachments.some((a) => a.name === fileName);
+                  const next = replaced
+                    ? attachments.map((a) =>
+                        a.name === fileName ? { name: fileName, fileId } : a,
+                      )
+                    : [...attachments, { name: fileName, fileId }];
                   await updateTestCaseMutation.mutateAsync({
                     id: row.id,
                     featureId: found.flow.featureId,
@@ -2039,14 +2052,14 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                     // requiredOn: "Both" echoes — same as editCase.
                     status: row.status as TestCase["status"],
                     title: row.title,
-                    mediaName: fileName,
-                    mediaFileId: fileId,
+                    mediaName: next[0].name,
+                    mediaFileId: next[0].fileId,
+                    mediaAttachmentsJson: JSON.stringify(next),
                   });
                   return {
                     title: row.title,
                     flowName: found.flow.name,
-                    mediaName: fileName,
-                    replaced: Boolean(row.mediaFileId),
+                    mediaNames: next.map((a) => a.name),
                   };
                 }
               : undefined,

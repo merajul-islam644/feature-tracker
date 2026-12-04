@@ -2754,6 +2754,8 @@ export interface UpdateTestCaseInput {
   mediaName?: string;
   /** Blocks storage fileId backing `mediaName`. */
   mediaFileId?: string;
+  /** JSON array of ALL attachments on this case (multi-attach). */
+  mediaAttachmentsJson?: string;
 }
 
 /**
@@ -2795,6 +2797,9 @@ export function useUpdateTestCase(): UseMutationResult<
         ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
         ...(patch.mediaName !== undefined ? { mediaName: patch.mediaName } : {}),
         ...(patch.mediaFileId !== undefined ? { mediaFileId: patch.mediaFileId } : {}),
+        ...(patch.mediaAttachmentsJson !== undefined
+          ? { mediaAttachmentsJson: patch.mediaAttachmentsJson }
+          : {}),
       } as Partial<CloudTestCase>)) as { data?: CloudTestCase } | CloudTestCase;
       const item =
         "data" in updated && updated.data

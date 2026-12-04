@@ -1318,6 +1318,42 @@ export const TEST_CASE_PRIORITY_VALUES: readonly TestCasePriority[] = [
   "high",
 ];
 
+/** Parse a TestCase row's attachment list. Primary source is the JSON
+ *  column; a falsy/unparseable value (rows written before multi-attach,
+ *  or a corrupt payload) falls back to the single legacy pair, so no
+ *  attachment ever silently disappears from the UI. */
+function parseMediaAttachments(
+  t: CloudTestCase,
+): { name: string; fileId: string }[] {
+  if (t.mediaAttachmentsJson) {
+    try {
+      const parsed = JSON.parse(t.mediaAttachmentsJson) as unknown;
+      if (Array.isArray(parsed)) {
+        const list = parsed
+          .map((entry) =>
+            entry && typeof entry === "object"
+              ? (entry as { name?: unknown; fileId?: unknown })
+              : null,
+          )
+          .filter(
+            (entry): entry is { name: string; fileId: string } =>
+              !!entry &&
+              typeof entry.name === "string" &&
+              typeof entry.fileId === "string" &&
+              entry.name !== "" &&
+              entry.fileId !== "",
+          );
+        if (list.length > 0) return list;
+      }
+    } catch {
+      /* fall through to the legacy pair */
+    }
+  }
+  return t.mediaName && t.mediaFileId
+    ? [{ name: t.mediaName, fileId: t.mediaFileId }]
+    : [];
+}
+
 export interface CloudTestCase {
   ItemId: string;
   featureId: string;
@@ -1335,6 +1371,13 @@ export interface CloudTestCase {
   mediaName?: string;
   /** Blocks storage fileId backing `mediaName` (for download URLs). */
   mediaFileId?: string;
+  /**
+   * JSON string of ALL attachments on this case —
+   * `[{"name":"shot.png","fileId":"..."},…]`. Screenshots AND page
+   * snapshots live together here. Legacy rows predate it (undefined);
+   * `toTestCase` falls back to the single mediaName/mediaFileId pair.
+   */
+  mediaAttachmentsJson?: string;
   isDeletable?: boolean;
   CreatedDate: string;
   LastUpdatedDate: string;
@@ -1356,9 +1399,14 @@ export interface TestCase {
   /** Sparse stringified integer ("0", "10", "20", ...). Smaller sorts first. */
   order: string;
   tags: string[];
-  /** Display name of the attached pic/video ("" when none). */
+  /** ALL attachments on this case, screenshots and snapshots together.
+   *  Parsed from `mediaAttachmentsJson`; legacy rows without it fall
+   *  back to the single mediaName/mediaFileId pair. Empty when none. */
+  mediaAttachments: { name: string; fileId: string }[];
+  /** Display name of the FIRST attachment ("" when none) — kept in sync
+   *  on every write so older readers stay correct. */
   mediaName: string;
-  /** Blocks storage fileId backing `mediaName` ("" when none). */
+  /** Blocks storage fileId of the FIRST attachment ("" when none). */
   mediaFileId: string;
   /**
    * Whether the row can be deleted from the spreadsheet UI. The 10
@@ -1403,8 +1451,13 @@ export function toTestCase(t: CloudTestCase): TestCase {
     assignedTo: t.assignedTo ?? "",
     order: t.order ?? "",
     tags: Array.isArray(t.tags) ? t.tags : [],
-    // Media attachment ("" when the row has none) — legacy rows predate
-    // the media columns, so both default to empty string.
+    // ALL attachments (screenshots + snapshots together), parsed from the
+    // JSON list column. Tolerant parse: a malformed/legacy value falls
+    // back to the single mediaName/mediaFileId pair, so rows written by
+    // the pre-multi-attach build keep their one attachment visible.
+    mediaAttachments: parseMediaAttachments(t),
+    // First-attachment mirrors — kept in sync on every write so any
+    // reader that only knows the legacy pair still shows something.
     mediaName: t.mediaName ?? "",
     mediaFileId: t.mediaFileId ?? "",
     // `isDeletable` defaults to `true` when missing. This is a
@@ -2527,6 +2580,7 @@ export const testCasesCollection = scopedCollection<CloudTestCase>(
       "isDeletable",
       "mediaName",
       "mediaFileId",
+      "mediaAttachmentsJson",
       "CreatedBy",
       "CreatedDate",
       "LastUpdatedBy",
