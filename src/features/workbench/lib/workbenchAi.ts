@@ -30,6 +30,11 @@ export type WorkbenchAiDeps = {
   root: string;
   /** Load + return the CURRENT content of a workspace file. */
   readCurrent: (path: string) => Promise<string>;
+  /** Per-run read cache: path → content last returned to the model.
+    * A re-read of byte-identical content answers with a stub instead of
+    * the full text, so the model cannot burn turns re-reading files it
+    * already holds in the ledger. */
+  readCache?: Map<string, string>;
   /** Queue an AI-proposed file change (diff review, not a disk write). */
   proposeEdit: (path: string, content: string, summary: string) => void;
   /** AUTO mode: write the file to disk immediately — no review gate.
@@ -350,7 +355,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "workspace_exec_command",
     description:
-      "Run a shell command at the workspace root (builds, tests, git — 5 min cap). Long-lived dev servers are REFUSED. Output also appears in the user's Output panel.",
+      "Run a shell command at the workspace root (builds, tests, git — 5 min cap). Long-lived dev servers are REFUSED. Output also appears in the user's Output panel. On Windows the shell is cmd.exe: chain commands with `&&` — never `;` (there it is not a separator; it glues into the previous command's arguments and produces garbage output).",
     input_schema: {
       type: "object",
       properties: {
@@ -363,7 +368,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "workspace_dev_server",
     description:
-      "Start or stop the project's long-lived dev server (the exec tool refuses those). action=start spawns the command (default npm run dev) DETACHED on the given port, waits for HTTP readiness and returns the URL. action=stop kills it.",
+      "Start or stop the project's long-lived dev server (the exec tool refuses those). action=start spawns the command (default npm run dev) DETACHED on the given port, waits for HTTP readiness and returns the URL. action=stop kills it. The runner injects --port itself (as `-- --port` for run-style commands), so pass a plain command like `npm run dev` — never bake a port into package.json scripts for this. If start fails, the error carries the command's real stderr: diagnose THAT cause. Rewriting project files is never the fix for a dev server that did not come up.",
     input_schema: {
       type: "object",
       properties: {
@@ -809,9 +814,17 @@ async function executeTool(
         const path = str("path");
         if (!path) return "Error: missing path.";
         const content = await deps.readCurrent(path);
-        return content === null
-          ? `Error: "${path}" does not exist.`
-          : clip(`Content of ${path}:\n${content}`, FILE_CAP);
+        if (content === null) return `Error: "${path}" does not exist.`;
+        // RE-READ DEDUP: nothing told the model that a re-read returns
+        // the same bytes, so it kept re-reading files to "be sure"
+        // (live-observed: one run read the same source files five times
+        // without acting). Byte-identical content now answers with a
+        // stub that names the reason — cheap, and it breaks the loop.
+        if (deps.readCache?.get(path) === content) {
+          return `(unchanged since your last read of ${path} — the full content is already in this conversation; do NOT re-read, act on it)`;
+        }
+        deps.readCache?.set(path, content);
+        return clip(`Content of ${path}:\n${content}`, FILE_CAP);
       }
       case "workspace_write_file": {
         const path = str("path");
@@ -1631,6 +1644,10 @@ export async function runWorkbenchAiTurn({
   // ONCE with an explicit "respond now" nudge before giving up.
   let nudgedEmptyReply = false;
   const newLedger: { role: "user" | "assistant"; content: string }[] = [];
+  // Per-run file-read cache — executeTool's workspace_read_file stubs
+  // byte-identical re-reads through it (see the read branch), so the
+  // model cannot loop on files it already holds.
+  const readCache = new Map<string, string>();
   // Every produced entry goes into BOTH arrays: `ledger` is what the
   // NEXT turn's request sends as history (without it the model saw a
   // clean slate every continuation turn — the observed infinite
@@ -1865,23 +1882,35 @@ export async function runWorkbenchAiTurn({
     const results: string[] = [];
     // onScreenshots/onSnapshot ride through deps — executeTool is where
     // browser results (and their saved paths / page trees) land.
-    const toolDeps: WorkbenchAiDeps =
-      onScreenshots || onSnapshot || onConsole || onNetwork
-        ? {
-            ...deps,
-            ...(onScreenshots ? { onScreenshots } : {}),
-            ...(onSnapshot ? { onSnapshot } : {}),
-            ...(onConsole ? { onConsole } : {}),
-            ...(onNetwork ? { onNetwork } : {}),
-          }
-        : deps;
+    const toolDeps: WorkbenchAiDeps = {
+      ...deps,
+      readCache,
+      ...(onScreenshots ? { onScreenshots } : {}),
+      ...(onSnapshot ? { onSnapshot } : {}),
+      ...(onConsole ? { onConsole } : {}),
+      ...(onNetwork ? { onNetwork } : {}),
+    };
     for (const tool of toolUses) {
       toolCalls += 1;
       onActivity?.(describeToolCall(tool.name, tool.input ?? {}));
       const outcome = await executeTool(tool.name, tool.input ?? {}, toolDeps);
       results.push(`[${tool.name}] ${outcome}`);
     }
-    const resultsText = clip(results.join("\n\n"), 2_000);
+    // LEDGER RETENTION is per result type — the old single clip(…, 2_000)
+    // over the WHOLE turn discarded nearly every read: a read carries up
+    // to FILE_CAP of file text, so the ledger kept roughly the first
+    // lines of the first result plus "… (truncated)", and from the next
+    // turn on the model could no longer see the files it had read —
+    // live-observed as the same files read five times in one run. Reads
+    // (the model's working memory) persist at their full cap; every
+    // other result keeps RESULT_CAP; a 48k ceiling guards a pathological
+    // many-large-reads turn from bloating the request.
+    const resultsText = clip(
+      results
+        .map((line) => (line.startsWith("[workspace_read_file]") ? clip(line, FILE_CAP) : clip(line, RESULT_CAP)))
+        .join("\n\n"),
+      48_000,
+    );
     record({ role: "user", content: `[tool results]\n${resultsText}` });
   }
 
