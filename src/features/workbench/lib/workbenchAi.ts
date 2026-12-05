@@ -389,7 +389,7 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "browser",
     description:
-      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. browser_take_screenshot {filename?: string, fullPage?: boolean} — pass fullPage: true for WHOLE-PAGE evidence; the default captures only the viewport and crops long pages. EVERY screenshot is auto-saved into the OPEN WORKSPACE at qa-evidence/<name>.png (visible in the user's file tree) and the result names the saved path — cite that path as the Evidence Reference in bug reports and test cases. Screenshots are ALSO shown inline in the chat automatically; you never need to re-describe the image pixel by pixel. LOCAL FILES: to open a file from the open workspace, pass its path DIRECTLY as url — `page.html`, `D:\\dir\\page.html`, or `file:///D:/dir/page.html` all work (the bridge turns them into a local preview URL automatically; the page's own relative assets load too, and the raw file: protocol is NOT usable). NEVER start a server to view workspace files — the direct navigate IS the whole flow.",
+      "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. browser_take_screenshot {filename?: string, fullPage?: boolean} — pass fullPage: true for WHOLE-PAGE evidence; the default captures only the viewport and crops long pages. EVERY screenshot is auto-saved into the OPEN WORKSPACE at qa-evidence/<name>.png (visible in the user's file tree) and the result names the saved path — cite that path as the Evidence Reference in bug reports and test cases. Screenshots are ALSO shown inline in the chat to the user AND ATTACHED to your NEXT turn as a real image you SEE — analyze the capture (what the UI actually shows) and verify the state you claim before ever calling a fix done; a screenshot alone proves nothing, only what is VISIBLE IN IT does. LOCAL FILES: to open a file from the open workspace, pass its path DIRECTLY as url — `page.html`, `D:\\dir\\page.html`, or `file:///D:/dir/page.html` all work (the bridge turns them into a local preview URL automatically; the page's own relative assets load too, and the raw file: protocol is NOT usable). NEVER start a server to view workspace files — the direct navigate IS the whole flow.",
     input_schema: {
       type: "object",
       properties: {
@@ -679,6 +679,7 @@ Rules:
 - NEVER repeat a tool call you already made — act on the results you already have and push FORWARD to completion. Concretely: at most TWO reads of the same file in one task (a re-read answers only one question — "did it change?"); a file-not-found result is FINAL for that path — browse the tree once, use the REAL paths, never retry the same wrong path. A task ends with a final report, not with re-reading the same files.
 - DESIGN-MATCH TASKS — the user says a design doesn't match a reference ("mockup.html-এর মতো করো", "design ta mile na"): (1) read the reference ONCE and the target style files ONCE, extracting CONCRETE tokens — exact hex colors, gradients, font family/weights, radii, spacing, shadows, layout structure, dark/light behavior; (2) APPLY in the VERY NEXT action — edit the CSS/components to those tokens in the same turn; announcing yet another "comparison round" instead of editing is a failure; (3) VERIFY visually — screenshot the reference and the live app, compare, fix visible diffs. NEVER slide a design-match task into feature work, a full testing workflow, or registry writes — the deliverable is the restyled app, proven by a side-by-side screenshot.
 - THINK FIRST: before your first tool call, output a short numbered plan (2-5 steps). Adapt the plan as you learn. Before declaring success, VERIFY the result (read the file back / take a browser snapshot) — never report success unverified.
+- SCREENSHOT VERIFICATION — read the pixels, never the intention: when tool results say a screenshot was ATTACHED as a real image, you SEE it — analyze what the UI actually shows before judging anything. A capture proves nothing by existing: trace the reported issue in the image and say "fixed" ONLY when the visible pixels show the fix working, naming WHAT in the image proves it ("the error banner is gone; the success toast reads …"). If the image still shows the problem, say so plainly and keep working — NEVER claim success off a capture you did not examine, and NEVER describe image content you were not given (no image attached → judge from the tool's text output alone and mark the visual check as pending).
 - Finish what you start: keep executing your plan across turns until every step is done and verified, then give one final pass/fail summary.
 
 PRODUCTION BUILD STANDARD — every NEW app the user asks you to build is a PRODUCTION-GRADE PRODUCT, never a demo, toy or throwaway single-file page, unless the user EXPLICITLY asks for bare-bones. Think like a SYSTEM DESIGNER and SOFTWARE ARCHITECT first, then build:
@@ -1697,6 +1698,35 @@ export async function runWorkbenchAiTurn({
   // model cannot loop on files it already holds.
   const readCache = new Map<string, string>();
   const readRecounts = new Map<string, number>();
+  // VISION ATTACHMENTS: when a browser tool saves a screenshot, its bytes
+  // ride on the NEXT model call as real image blocks (the proxy injects
+  // them into the wire request) — the model SEES the capture instead of
+  // guessing success from a path it cannot open. The ledger itself stays
+  // strings (the panel/session/cloud persistence contract), so images are
+  // request-transient: attached exactly once, then dropped.
+  const pendingImageLoads: Promise<void>[] = [];
+  const pendingImages: { path: string; mediaType: string; data: string }[] = [];
+  let imagesForRequest: { path: string; mediaType: string; data: string }[] = [];
+  let lastCallImageCount = 0;
+  const queueImages = (paths: string[]): void => {
+    if (!deps.root) return;
+    for (const rawPath of paths.slice(0, 3)) {
+      const path = rawPath.replace(/\\/g, "/");
+      pendingImageLoads.push(
+        localFolder
+          .readRawImage({ root: deps.root, path })
+          .then((raw) => {
+            if (!raw || !raw.mime.startsWith("image/")) return;
+            // ~1.5 MB base64 ≈ 1.1 MB PNG — beyond that the pixel payload
+            // bloats the upstream request for no QA value; the path stays
+            // in the result text and the model judges from the next capture.
+            if (raw.content.length > 1_500_000) return;
+            pendingImages.push({ path, mediaType: raw.mime, data: raw.content });
+          })
+          .catch(() => undefined),
+      );
+    }
+  };
   // Every produced entry goes into BOTH arrays: `ledger` is what the
   // NEXT turn's request sends as history (without it the model saw a
   // clean slate every continuation turn — the observed infinite
@@ -1824,8 +1854,13 @@ export async function runWorkbenchAiTurn({
       // `ledger` carries the prompt + every prior turn's tool results —
       // the model continues WITH its context, never from scratch.
       history: ledger,
+      // Screenshot bytes from the PREVIOUS turn's browser tools — the
+      // proxy injects them as image blocks on the current user message.
+      // Attached to exactly ONE request, then dropped (request-transient).
+      ...(imagesForRequest.length > 0 ? { images: imagesForRequest } : {}),
       ...(streaming ? { stream: true } : {}),
     };
+    imagesForRequest = [];
     const requestHeaders = {
       "content-type": "application/json",
       // The Settings-saved gateway config rides as headers — without
@@ -1935,13 +1970,20 @@ export async function runWorkbenchAiTurn({
       ...deps,
       readCache,
       readRecounts,
-      ...(onScreenshots ? { onScreenshots } : {}),
+      // Screenshots fan out twice: bytes queue for the NEXT model call
+      // (vision), paths stay on the panel for the user's inline preview.
+      onScreenshots: (paths) => {
+        lastCallImageCount = paths.length;
+        queueImages(paths);
+        onScreenshots?.(paths);
+      },
       ...(onSnapshot ? { onSnapshot } : {}),
       ...(onConsole ? { onConsole } : {}),
       ...(onNetwork ? { onNetwork } : {}),
     };
     for (const tool of toolUses) {
       toolCalls += 1;
+      lastCallImageCount = 0;
       onActivity?.(describeToolCall(tool.name, tool.input ?? {}));
       const outcome = await executeTool(tool.name, tool.input ?? {}, toolDeps);
       // The dev-server tool is IDEMPOTENT: its start probes the port and
@@ -1959,8 +2001,24 @@ export async function runWorkbenchAiTurn({
           onActivity?.(`Dev server started — ${url}`);
         }
       }
-      results.push(`[${tool.name}] ${outcome}`);
+      // Tell the model the capture will be VISIBLE to it next turn —
+      // otherwise "screenshot saved: path" reads as evidence by itself,
+      // which is exactly the blind-"fixed" failure mode this prevents.
+      const visionNote =
+        lastCallImageCount > 0 && deps.root
+          ? "\n[The screenshot(s) just saved are ATTACHED to your next turn as real image(s) — you will SEE them. Judge success only from what the pixels show.]"
+          : "";
+      results.push(`[${tool.name}] ${outcome}${visionNote}`);
     }
+    // Settle every screenshot-byte fetch before the next model call; keep
+    // the LATEST two captures (a multi-screenshot turn wants the freshest
+    // evidence, and vision tokens charge per image) and drop the rest.
+    if (pendingImageLoads.length > 0) {
+      await Promise.all(pendingImageLoads);
+      pendingImageLoads.length = 0;
+    }
+    imagesForRequest = pendingImages.slice(-2);
+    pendingImages.length = 0;
     // LEDGER RETENTION is per result type — the old single clip(…, 2_000)
     // over the WHOLE turn discarded nearly every read: a read carries up
     // to FILE_CAP of file text, so the ledger kept roughly the first
