@@ -534,7 +534,7 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
         // Middleware revision marker — tells a running page (and the
         // developer) whether the config change that shaped the upstream
         // request is actually live, no server-log access required.
-        res.setHeader("x-ai-proxy-rev", "thinking-disabled-1");
+        res.setHeader("x-ai-proxy-rev", "ledger-passthrough-1");
         // Provider id defaults to "anthropic" — rows saved before the
         // provider column existed (no header, no `provider` field) keep
         // routing through Anthropic until the user opens Settings.
@@ -602,30 +602,32 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
             ["any", "auto", "tool"].includes(rawToolChoice.type)
               ? rawToolChoice
               : undefined;
-          // Optional short conversation history (the AI call is stateless
-          // per message). The Playwright MCP workflow is a cycle —
-          // navigate → snapshot → interact with a ref → re-snapshot — so
-          // the model needs the last few turns to know which refs it saw
-          // and what it already did. Entries are {role, content} strings;
-          // anything else is dropped. The params carry explicit shapes
-          // because the array arrives as `any` from JSON.parse — without
-          // them tsc -b flags the callbacks as implicit any.
+          // Conversation history — relayed VERBATIM, shape-validated only.
+          // The workbench agent loop (workbenchAi.ts) sends its full text
+          // ledger here: file-read entries up to ~24k chars and tool-result
+          // entries up to ~48k. The old defensive cap (last 8 entries,
+          // 2000 chars each) destroyed that context AT THE PROXY before the
+          // gateway ever saw it — the root cause of the live-observed
+          // re-read loops and "lost earlier context" failures (the model
+          // could only see its last ~4 turns, with file content chopped
+          // mid-word). Short-history callers (Issue Tracker assistant,
+          // Settings probe) are unaffected: pass-through forwards exactly
+          // what was sent. Budget discipline stays on the CLIENT
+          // (FILE_CAP / RESULT_CAP / ledger windows); the overall body
+          // bound stays on the transport (prod: readBodyCapped(5 MB)).
+          // The params carry explicit shapes because the array arrives as
+          // `any` from JSON.parse — without them tsc -b flags the
+          // callbacks as implicit any.
           type HistoryEntry = { role?: unknown; content?: unknown };
           const history: Array<{ role: "user" | "assistant"; content: string }> =
             Array.isArray(parsed?.history)
-              ? (parsed.history as HistoryEntry[])
-                  .filter(
-                    (m): m is { role: unknown; content: string } =>
-                      !!m &&
-                      (m.role === "user" || m.role === "assistant") &&
-                      typeof m.content === "string" &&
-                      m.content.trim() !== "",
-                  )
-                  .slice(-8)
-                  .map((m) => ({
-                    role: m.role as "user" | "assistant",
-                    content: m.content.slice(0, 2000),
-                  }))
+              ? (parsed.history as HistoryEntry[]).filter(
+                  (m): m is { role: "user" | "assistant"; content: string } =>
+                    !!m &&
+                    (m.role === "user" || m.role === "assistant") &&
+                    typeof m.content === "string" &&
+                    m.content.trim() !== "",
+                )
               : [];
 
           // ── SSE streaming passthrough ──

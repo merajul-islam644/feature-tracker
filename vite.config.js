@@ -555,7 +555,7 @@ function aiChatProxy(_env) {
                             // MIRRORED from vite.config.ts — this compiled file shadows the
                             // .ts for the Vite dev server (Vite resolves vite.config.js
                             // FIRST), so both files must carry the same middleware changes.
-                            res.setHeader("x-ai-proxy-rev", "thinking-disabled-1");
+                            res.setHeader("x-ai-proxy-rev", "ledger-passthrough-1");
                             providerId = headerValue("x-ai-chat-provider") || "anthropic";
                             cfg = {
                                 url: headerValue("x-ai-gateway-url"),
@@ -632,6 +632,12 @@ function aiChatProxy(_env) {
                                 ["any", "auto", "tool"].includes(rawToolChoice.type)
                                 ? rawToolChoice
                                 : undefined;
+                            // Conversation history — relayed VERBATIM, shape-validated
+                            // only (MIRRORED from vite.config.ts). The workbench agent
+                            // loop sends its full text ledger here (file reads up to
+                            // ~24k chars/entry). The old last-8 × 2000-char cap
+                            // destroyed that context AT THE PROXY — root cause of the
+                            // re-read loops and "lost earlier context" failures.
                             history_1 = Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.history)
                                 ? parsed.history
                                     .filter(function (m) {
@@ -640,11 +646,6 @@ function aiChatProxy(_env) {
                                         typeof m.content === "string" &&
                                         m.content.trim() !== "";
                                 })
-                                    .slice(-8)
-                                    .map(function (m) { return ({
-                                    role: m.role,
-                                    content: m.content.slice(0, 2000),
-                                }); })
                                 : [];
                             // Thinking directive — MIRRORED from vite.config.ts: this
                             // gateway (Anthropic-compat, GLM) IGNORES budget_tokens —
