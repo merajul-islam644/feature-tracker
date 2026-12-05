@@ -1405,21 +1405,21 @@ async function proxyAiChat(req, res) {
         ? rawToolChoice
         : undefined;
 
-    // History: last 8 entries, {role:user|assistant, content:string ≤ 2000}.
+    // History: relayed VERBATIM, shape-validated only — lockstep with
+    // vite.config.ts. The workbench agent loop sends its full text ledger
+    // (file reads up to ~24k chars/entry); the old last-8 × 2000-char cap
+    // destroyed that context AT THE PROXY before the gateway saw it — the
+    // root cause of the re-read loops and "lost earlier context" failures.
+    // Short-history callers are unaffected. The overall bound is
+    // readBodyCapped(MAX_BODY_BYTES) = 5 MB on the whole request body.
     const history = Array.isArray(parsed?.history)
-      ? parsed.history
-          .filter(
-            (m) =>
-              m &&
-              (m.role === "user" || m.role === "assistant") &&
-              typeof m.content === "string" &&
-              m.content.trim() !== "",
-          )
-          .slice(-8)
-          .map((m) => ({
-            role: m.role,
-            content: m.content.slice(0, 2000),
-          }))
+      ? parsed.history.filter(
+          (m) =>
+            m &&
+            (m.role === "user" || m.role === "assistant") &&
+            typeof m.content === "string" &&
+            m.content.trim() !== "",
+        )
       : [];
 
     // ── SSE streaming passthrough (lockstep with vite.config.ts) ──
