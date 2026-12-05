@@ -29,6 +29,41 @@
   z-index: 60;
 }
 
+/* ---------- Scrollbars: one quiet, smooth language everywhere ----------
+   Every scroll surface in the shell (tree, editor, output, AI panel,
+   proposals, modals) previously fell back to the OS scrollbar — a chunky
+   bar with arrow buttons that visually broke the panel chrome
+   (user-reported). This block, placed BEFORE the per-element rules below,
+   gives all of them one slim rounded grip: transparent track, thumb
+   inset from the track edge (background-clip trick), brightening on
+   hover/press. Kept EARLY on purpose: the deliberate `scrollbar-width:
+   none` overrides farther down (wb-tabs, wb-ai-tabs, xterm viewport) come
+   later in source order and still win on equal specificity, so hidden
+   scrollbars stay hidden. */
+.wb-root * {
+  scrollbar-width: thin;
+  scrollbar-color: hsl(var(--border) / 0.7) transparent;
+}
+.wb-root *::-webkit-scrollbar { width: 9px; height: 9px; }
+.wb-root *::-webkit-scrollbar-track,
+.wb-root *::-webkit-scrollbar-track-piece { background: transparent; }
+.wb-root *::-webkit-scrollbar-thumb {
+  background: hsl(var(--border) / 0.7);
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+  transition: background 0.15s ease;
+}
+.wb-root *::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--muted-foreground) / 0.55);
+  background-clip: padding-box;
+}
+.wb-root *::-webkit-scrollbar-thumb:active {
+  background: hsl(var(--muted-foreground) / 0.75);
+  background-clip: padding-box;
+}
+.wb-root *::-webkit-scrollbar-corner { background: transparent; }
+
 /* activity bar | sidebar | main, with the bottom panel stacked under
    the main area (VS Code layout). Hidden sidebar/panel collapse their
    auto tracks/rows to zero. */
