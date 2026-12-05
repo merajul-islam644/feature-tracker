@@ -964,14 +964,26 @@ async function writeStreamError(res, upstream) {
  * (lockstep with vite.config.ts → normalizeTurns). The workbench ledger
  * can carry back-to-back same-role rows; Anthropic's Messages API
  * rejects non-alternating messages outright — merge consecutive
- * same-role entries and lead with a user row.
+ * same-role entries and lead with a user row. Strings concatenate;
+ * content-block arrays append (a string side normalizes to one text
+ * block first) so vision attachments survive a merge.
  */
+function toBlocks(content) {
+  return typeof content === "string"
+    ? [{ type: "text", text: content }]
+    : Array.isArray(content)
+      ? content
+      : [];
+}
 function normalizeTurns(messages) {
   const merged = [];
   for (const message of messages) {
     const last = merged[merged.length - 1];
     if (last && last.role === message.role) {
-      last.content = `${last.content}\n\n${message.content}`;
+      last.content =
+        typeof last.content === "string" && typeof message.content === "string"
+          ? `${last.content}\n\n${message.content}`
+          : [...toBlocks(last.content), ...toBlocks(message.content)];
     } else {
       merged.push({ ...message });
     }
@@ -1422,6 +1434,40 @@ async function proxyAiChat(req, res) {
         )
       : [];
 
+    // Vision attachments — lockstep with vite.config.ts: the workbench
+    // engine attaches screenshot bytes (base64) OUT-OF-BAND of the string
+    // ledger; they inject as image blocks on the CURRENT user message
+    // only. Validated + capped (3 images, 2 MB base64 each).
+    const images = Array.isArray(parsed?.images)
+      ? parsed.images
+          .filter((img) => img && typeof img === "object")
+          .map((img) => ({
+            mediaType: typeof img.mediaType === "string" ? img.mediaType : "image/png",
+            data: typeof img.data === "string" ? img.data : "",
+          }))
+          .filter(
+            (img) =>
+              /^image\/(png|jpe?g|webp|gif)$/i.test(img.mediaType) &&
+              img.data.length > 0 &&
+              img.data.length <= 2_000_000,
+          )
+          .slice(0, 3)
+      : [];
+    const userContent =
+      images.length === 0
+        ? userText
+        : [
+            ...(userText ? [{ type: "text", text: userText }] : []),
+            ...images.map((img) => ({
+              type: "image",
+              source: { type: "base64", media_type: img.mediaType, data: img.data },
+            })),
+          ];
+    const isImageRejection = (err) =>
+      err instanceof Error &&
+      /upstream_400/i.test(err.message) &&
+      /image/i.test(err.message);
+
     // ── SSE streaming passthrough (lockstep with vite.config.ts) ──
     // When the client asks (stream:true), the selected provider streams
     // the answer as Anthropic-format SSE (Anthropic relayed byte-for-byte,
@@ -1431,39 +1477,68 @@ async function proxyAiChat(req, res) {
     if (parsed?.stream === true) {
       responseStarted = true;
       clearTimeout(chatTimer);
-      await provider.streamChat(
-        cfg,
-        {
-          model: cfg.model,
-          max_tokens: 16384,
-          system: systemPrompt,
-          messages: normalizeTurns([...history, { role: "user", content: userText }]),
-          ...(tools ? { tools } : {}),
-          ...(toolChoice ? { tool_choice: toolChoice } : {}),
-          stream: true,
-        },
-        res,
-        abort.signal,
-      );
+      const streamOnce = (withImages) =>
+        provider.streamChat(
+          cfg,
+          {
+            model: cfg.model,
+            max_tokens: 16384,
+            system: systemPrompt,
+            messages: normalizeTurns([
+              ...history,
+              { role: "user", content: withImages ? userContent : userText },
+            ]),
+            ...(tools ? { tools } : {}),
+            ...(toolChoice ? { tool_choice: toolChoice } : {}),
+            stream: true,
+          },
+          res,
+          abort.signal,
+        );
+      try {
+        await streamOnce(true);
+      } catch (err) {
+        // A text-only model 400s on image blocks — retry once without so
+        // the run degrades to text-only instead of dying.
+        if (isImageRejection(err)) {
+          await streamOnce(false);
+        } else {
+          throw err;
+        }
+      }
       return;
     }
 
     // Provider receives an Anthropic-format body; each provider
     // factory translates to its native wire (or passes through for
     // Anthropic) and returns Anthropic-format JSON.
+    const sendOnce = (withImages) =>
+      provider.sendChat(
+        cfg,
+        {
+          model: cfg.model,
+          max_tokens: 4096,
+          system: systemPrompt,
+          messages: normalizeTurns([
+            ...history,
+            { role: "user", content: withImages ? userContent : userText },
+          ]),
+          ...(tools ? { tools } : {}),
+          ...(toolChoice ? { tool_choice: toolChoice } : {}),
+        },
+        abort.signal,
+      );
     const upstreamStart = Date.now();
-    const response = await provider.sendChat(
-      cfg,
-      {
-        model: cfg.model,
-        max_tokens: 4096,
-        system: systemPrompt,
-        messages: normalizeTurns([...history, { role: "user", content: userText }]),
-        ...(tools ? { tools } : {}),
-        ...(toolChoice ? { tool_choice: toolChoice } : {}),
-      },
-      abort.signal,
-    );
+    let response;
+    try {
+      response = await sendOnce(true);
+    } catch (err) {
+      if (isImageRejection(err)) {
+        response = await sendOnce(false);
+      } else {
+        throw err;
+      }
+    }
     upstreamMs = Date.now() - upstreamStart;
     // eslint-disable-next-line no-console
     console.log(

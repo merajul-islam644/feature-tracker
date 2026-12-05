@@ -34,11 +34,19 @@ import type { ServerResponse } from "http";
 // ─────────────────────────────────────────────────────────────────────────
 
 // Wire shape we get from the client (same as today; no client change).
+// Vision: a message's content is a string OR Anthropic content blocks —
+// the workbench engine attaches screenshot bytes as image blocks on the
+// CURRENT user message (request-transient; the persisted ledger stays
+// strings). Providers translate per their native wire.
+type ImageSource = { type: "base64"; media_type: string; data: string };
+type ContentBlock = { type: string; text?: string; source?: ImageSource };
+type MessageContent = string | ContentBlock[];
+
 type AnthropicRequestBody = {
   model: string;
   max_tokens: number;
   system: string;
-  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  messages: Array<{ role: "user" | "assistant"; content: MessageContent }>;
   tools?: Array<{
     name: string;
     description?: string;
@@ -122,15 +130,22 @@ function sseEvent(res: ServerResponse, event: Record<string, unknown>): void {
  *  "[tool results]" user entry followed by the next user text), and
  *  Anthropic's Messages API rejects non-alternating messages outright —
  *  merge consecutive same-role entries and lead with a user row so any
- *  provider accepts the shape. */
+ *  provider accepts the shape. Strings concatenate; block arrays append
+ *  (a string side normalizes to a single text block first) so the
+ *  vision attachments on the injected user message survive a merge. */
 function normalizeTurns(
-  messages: Array<{ role: "user" | "assistant"; content: string }>,
-): Array<{ role: "user" | "assistant"; content: string }> {
-  const merged: Array<{ role: "user" | "assistant"; content: string }> = [];
+  messages: Array<{ role: "user" | "assistant"; content: MessageContent }>,
+): Array<{ role: "user" | "assistant"; content: MessageContent }> {
+  const toBlocks = (content: MessageContent): ContentBlock[] =>
+    typeof content === "string" ? [{ type: "text", text: content }] : content;
+  const merged: Array<{ role: "user" | "assistant"; content: MessageContent }> = [];
   for (const message of messages) {
     const last = merged[merged.length - 1];
     if (last && last.role === message.role) {
-      last.content = `${last.content}\n\n${message.content}`;
+      last.content =
+        typeof last.content === "string" && typeof message.content === "string"
+          ? `${last.content}\n\n${message.content}`
+          : [...toBlocks(last.content), ...toBlocks(message.content)];
     } else {
       merged.push({ ...message });
     }
@@ -232,10 +247,28 @@ function createAnthropicChatProvider(): ChatProvider {
 function toOpenAiRequest(
   cfg: { url: string; token: string; model: string },
   body: AnthropicRequestBody,
-): { model: string; max_tokens: number; messages: Array<{ role: string; content: string }>; tools?: unknown[] } {
-  const openaiMessages = body.system
-    ? [{ role: "system", content: body.system }, ...body.messages]
-    : [...body.messages];
+): { model: string; max_tokens: number; messages: Array<{ role: string; content: unknown }>; tools?: unknown[] } {
+  // Content blocks → OpenAI parts: image blocks become data-URL
+  // image_url parts (vision models render them; text-only models 400 —
+  // the middleware's image-rejection retry then strips and re-sends).
+  const toContent = (content: MessageContent): unknown => {
+    if (typeof content === "string") return content;
+    return content.map((block) =>
+      block.type === "image" && block.source?.type === "base64"
+        ? {
+            type: "image_url",
+            image_url: { url: `data:${block.source.media_type};base64,${block.source.data}` },
+          }
+        : { type: "text", text: block.text ?? "" },
+    );
+  };
+  const openaiMessages: Array<{ role: string; content: unknown }> = body.messages.map((m) => ({
+    role: m.role,
+    content: toContent(m.content),
+  }));
+  if (body.system) {
+    openaiMessages.unshift({ role: "system", content: body.system });
+  }
   const openaiTools = body.tools?.map((t) => ({
     type: "function",
     function: {
@@ -534,7 +567,7 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
         // Middleware revision marker — tells a running page (and the
         // developer) whether the config change that shaped the upstream
         // request is actually live, no server-log access required.
-        res.setHeader("x-ai-proxy-rev", "ledger-passthrough-1");
+        res.setHeader("x-ai-proxy-rev", "vision-1");
         // Provider id defaults to "anthropic" — rows saved before the
         // provider column existed (no header, no `provider` field) keep
         // routing through Anthropic until the user opens Settings.
@@ -629,6 +662,44 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
                     m.content.trim() !== "",
                 )
               : [];
+          // Vision attachments — the workbench engine attaches screenshot
+          // bytes it just saved (base64). They ride OUT-OF-BAND of the
+          // string ledger and are injected as image blocks on the CURRENT
+          // user message only — the model sees each capture exactly once,
+          // the turn after it was taken. Validated + capped (3 images,
+          // 2 MB base64 each): a buggy client can't balloon the upstream
+          // request.
+          type ImageAttachment = { mediaType: string; data: string };
+          const images: ImageAttachment[] = Array.isArray(parsed?.images)
+            ? (parsed.images as unknown[])
+                .filter(
+                  (img): img is { mediaType?: unknown; data?: unknown } =>
+                    !!img && typeof img === "object",
+                )
+                .map((img) => ({
+                  mediaType: typeof img.mediaType === "string" ? img.mediaType : "image/png",
+                  data: typeof img.data === "string" ? img.data : "",
+                }))
+                .filter(
+                  (img) =>
+                    /^image\/(png|jpe?g|webp|gif)$/i.test(img.mediaType) &&
+                    img.data.length > 0 &&
+                    img.data.length <= 2_000_000,
+                )
+                .slice(0, 3)
+            : [];
+          const userContent: MessageContent =
+            images.length === 0
+              ? userText
+              : [
+                  ...(userText ? [{ type: "text", text: userText }] : []),
+                  ...images.map(
+                    (img): ContentBlock => ({
+                      type: "image",
+                      source: { type: "base64", media_type: img.mediaType, data: img.data },
+                    }),
+                  ),
+                ];
 
           // ── SSE streaming passthrough ──
           // When the client asks (stream:true), the selected provider
@@ -651,14 +722,17 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
               : undefined;
           // Request builder — one shape for both transport modes; the
           // thinking-retry below re-calls it with the field stripped.
-          const makeBody = (withThinking: boolean) => ({
+          const makeBody = (withThinking: boolean, withImages = true) => ({
             model: cfg.model,
             // 16384 — reasoning models (MiniMax-M3) spend thousands of
             // tokens thinking before any content; 4096 truncated them
             // mid-thought, returning content:null with stop max_tokens.
             max_tokens: 16384,
             system: systemPrompt,
-            messages: normalizeTurns([...history, { role: "user", content: userText }]),
+            messages: normalizeTurns([
+              ...history,
+              { role: "user" as const, content: withImages ? userContent : userText },
+            ]),
             ...(tools ? { tools } : {}),
             ...(toolChoice ? { tool_choice: toolChoice } : {}),
             ...(withThinking && thinkingBound ? { thinking: thinkingBound } : {}),
@@ -671,22 +745,39 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
             err instanceof Error &&
             /upstream_400/i.test(err.message) &&
             /thinking/i.test(err.message);
+          // Same contract for vision: a TEXT-ONLY model 400s on image
+          // blocks — retry once with the images stripped so the run
+          // degrades to text-only instead of dying.
+          const isImageRejection = (err: unknown): boolean =>
+            err instanceof Error &&
+            /upstream_400/i.test(err.message) &&
+            /image/i.test(err.message);
           if (parsed?.stream === true) {
             try {
               await provider.streamChat(
                 cfg,
-                { ...makeBody(true), stream: true },
+                { ...makeBody(true, true), stream: true },
                 res,
                 abort.signal,
               );
             } catch (err) {
-              if (!isThinkingRejection(err)) throw err;
-              await provider.streamChat(
-                cfg,
-                { ...makeBody(false), stream: true },
-                res,
-                abort.signal,
-              );
+              if (isThinkingRejection(err)) {
+                await provider.streamChat(
+                  cfg,
+                  { ...makeBody(false, true), stream: true },
+                  res,
+                  abort.signal,
+                );
+              } else if (isImageRejection(err)) {
+                await provider.streamChat(
+                  cfg,
+                  { ...makeBody(true, false), stream: true },
+                  res,
+                  abort.signal,
+                );
+              } else {
+                throw err;
+              }
             }
             return;
           }
@@ -696,10 +787,15 @@ function aiChatProxy(_env: Record<string, string>): Plugin {
           // Anthropic) and returns Anthropic-format JSON.
           let response;
           try {
-            response = await provider.sendChat(cfg, makeBody(true), abort.signal);
+            response = await provider.sendChat(cfg, makeBody(true, true), abort.signal);
           } catch (err) {
-            if (!isThinkingRejection(err)) throw err;
-            response = await provider.sendChat(cfg, makeBody(false), abort.signal);
+            if (isThinkingRejection(err)) {
+              response = await provider.sendChat(cfg, makeBody(false, true), abort.signal);
+            } else if (isImageRejection(err)) {
+              response = await provider.sendChat(cfg, makeBody(true, false), abort.signal);
+            } else {
+              throw err;
+            }
           }
           if (disconnected || abort.signal.aborted) {
             // Browser went away mid-call; nothing to send back.

@@ -94,7 +94,9 @@ function normalizeTurns(messages) {
         var message = messages_1[_i];
         var last = merged[merged.length - 1];
         if (last && last.role === message.role) {
-            last.content = "".concat(last.content, "\n\n").concat(message.content);
+            last.content = typeof last.content === "string" && typeof message.content === "string"
+                ? "".concat(last.content, "\n\n").concat(message.content)
+                : toBlocks(last.content).concat(toBlocks(message.content));
         }
         else {
             merged.push(__assign({}, message));
@@ -104,6 +106,14 @@ function normalizeTurns(messages) {
         merged.unshift({ role: "user", content: "(conversation context)" });
     }
     return merged;
+}
+/** String ↔ content-block normalization (MIRRORED from vite.config.ts) —
+ *  vision attachments ride as Anthropic image blocks; a string side of a
+ *  merge normalizes to a single text block first. */
+function toBlocks(content) {
+    return typeof content === "string"
+        ? [{ type: "text", text: content }]
+        : Array.isArray(content) ? content : [];
 }
 /** Pump a byte stream to the client verbatim — the passthrough core. */
 function pipeToRes(body, res) {
@@ -243,8 +253,25 @@ function createAnthropicChatProvider() {
 //     Schema for the function parameter shape).
 function toOpenAiRequest(cfg, body) {
     var _a;
-    var openaiMessages = body.system
-        ? __spreadArray([{ role: "system", content: body.system }], body.messages, true) : __spreadArray([], body.messages, true);
+    // Content blocks → OpenAI parts (MIRRORED from vite.config.ts): image
+    // blocks become data-URL image_url parts (vision models render them;
+    // text-only models 400 — the middleware's image-rejection retry then
+    // strips and re-sends).
+    var toContent = function (content) {
+        if (typeof content === "string")
+            return content;
+        var blocks = Array.isArray(content) ? content : [];
+        return blocks.map(function (b) {
+            var _a;
+            return b && b.type === "image" && ((_a = b.source) === null || _a === void 0 ? void 0 : _a.type) === "base64"
+                ? { type: "image_url", image_url: { url: "data:".concat(b.source.media_type, ";base64,").concat(b.source.data) } }
+                : { type: "text", text: typeof b.text === "string" ? b.text : "" };
+        });
+    };
+    var openaiMessages = body.messages.map(function (m) { return ({ role: m.role, content: toContent(m.content) }); });
+    if (body.system) {
+        openaiMessages.unshift({ role: "system", content: body.system });
+    }
     var openaiTools = (_a = body.tools) === null || _a === void 0 ? void 0 : _a.map(function (t) {
         var _a;
         return ({
@@ -533,7 +560,7 @@ function aiChatProxy(_env) {
         configureServer: function (server) {
             var _this = this;
             server.middlewares.use("/api/ai/chat", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var headerValue, providerId, cfg, provider, abort, disconnected, chunks, chunk, e_1_1, raw, parsed, userText, systemPrompt, tools, rawToolChoice, toolChoice, thinkingBound, makeBody, doChat, isThinkingRejection, runTurn, history_1, response, err_1;
+                var headerValue, providerId, cfg, provider, abort, disconnected, chunks, chunk, e_1_1, raw, parsed, userText, systemPrompt, tools, rawToolChoice, toolChoice, thinkingBound, makeBody, doChat, isThinkingRejection, isImageRejection, runTurn, history_1, images, userContent, response, err_1;
                 var _a, req_1, req_1_1;
                 var _b, e_1, _c, _d;
                 return __generator(this, function (_e) {
@@ -555,7 +582,7 @@ function aiChatProxy(_env) {
                             // MIRRORED from vite.config.ts — this compiled file shadows the
                             // .ts for the Vite dev server (Vite resolves vite.config.js
                             // FIRST), so both files must carry the same middleware changes.
-                            res.setHeader("x-ai-proxy-rev", "ledger-passthrough-1");
+                            res.setHeader("x-ai-proxy-rev", "vision-1");
                             providerId = headerValue("x-ai-chat-provider") || "anthropic";
                             cfg = {
                                 url: headerValue("x-ai-gateway-url"),
@@ -647,6 +674,36 @@ function aiChatProxy(_env) {
                                         m.content.trim() !== "";
                                 })
                                 : [];
+                            // Vision attachments — MIRRORED from vite.config.ts: the
+                            // workbench engine attaches screenshot bytes it just saved
+                            // (base64). They ride OUT-OF-BAND of the string ledger and
+                            // inject as image blocks on the CURRENT user message only —
+                            // the model sees each capture exactly once. Validated +
+                            // capped (3 images, 2 MB base64 each).
+                            images = Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.images)
+                                ? parsed.images
+                                    .filter(function (img) { return !!img && typeof img === "object"; })
+                                    .map(function (img) {
+                                    return {
+                                        mediaType: typeof (img && img.mediaType) === "string" ? img.mediaType : "image/png",
+                                        data: typeof (img && img.data) === "string" ? img.data : "",
+                                    };
+                                })
+                                    .filter(function (img) {
+                                    return /^image\/(png|jpe?g|webp|gif)$/i.test(img.mediaType) &&
+                                        img.data.length > 0 &&
+                                        img.data.length <= 2000000;
+                                })
+                                    .slice(0, 3)
+                                : [];
+                            userContent = images.length === 0
+                                ? userText
+                                : __spreadArray(__spreadArray([], (userText ? [{ type: "text", text: userText }] : []), true), images.map(function (img) {
+                                    return {
+                                        type: "image",
+                                        source: { type: "base64", media_type: img.mediaType, data: img.data },
+                                    };
+                                }), true);
                             // Thinking directive — MIRRORED from vite.config.ts: this
                             // gateway (Anthropic-compat, GLM) IGNORES budget_tokens —
                             // a "enabled"+6144 request still burned all 16384 output
@@ -658,12 +715,13 @@ function aiChatProxy(_env) {
                             thinkingBound = !toolChoice || toolChoice.type === "auto"
                                 ? { type: "disabled" }
                                 : undefined;
-                            makeBody = function (withThinking) {
+                            makeBody = function (withThinking, withImages) {
+                                if (withImages === void 0) { withImages = true; }
                                 return __assign(__assign(__assign(__assign({ model: cfg.model,
                                 // 16384 — reasoning models (MiniMax-M3) spend thousands of
                                 // tokens thinking before any content; 4096 truncated them
                                 // mid-thought, returning content:null with stop max_tokens.
-                                max_tokens: 16384, system: systemPrompt, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [{ role: "user", content: userText }], false)) }, (tools ? { tools: tools } : {})), (toolChoice ? { tool_choice: toolChoice } : {})), (withThinking && thinkingBound ? { thinking: thinkingBound } : {})));
+                                max_tokens: 16384, system: systemPrompt, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [{ role: "user", content: withImages ? userContent : userText }], false)) }, (tools ? { tools: tools } : {})), (toolChoice ? { tool_choice: toolChoice } : {})), (withThinking && thinkingBound ? { thinking: thinkingBound } : {})));
                             };
                             doChat = function (body) {
                                 if ((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true) {
@@ -679,12 +737,23 @@ function aiChatProxy(_env) {
                                     /upstream_400/i.test(err.message) &&
                                     /thinking/i.test(err.message);
                             };
+                            // Same contract for vision (MIRRORED from vite.config.ts): a
+                            // TEXT-ONLY model 400s on image blocks — retry once with
+                            // the images stripped so the run degrades to text-only.
+                            isImageRejection = function (err) {
+                                return err instanceof Error &&
+                                    /upstream_400/i.test(err.message) &&
+                                    /image/i.test(err.message);
+                            };
                             runTurn = function (withThinking) {
-                                return doChat(makeBody(withThinking)).catch(function (err) {
-                                    if (!isThinkingRejection(err)) {
-                                        throw err;
+                                return doChat(makeBody(withThinking, true)).catch(function (err) {
+                                    if (isThinkingRejection(err)) {
+                                        return doChat(makeBody(false, true));
                                     }
-                                    return doChat(makeBody(false));
+                                    if (isImageRejection(err)) {
+                                        return doChat(makeBody(withThinking, false));
+                                    }
+                                    throw err;
                                 });
                             };
                             return [4 /*yield*/, runTurn(true)];
