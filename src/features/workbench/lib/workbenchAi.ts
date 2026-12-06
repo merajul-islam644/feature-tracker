@@ -387,6 +387,23 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
     },
   },
   {
+    name: "workspace_hosts_entry",
+    description:
+      "Manage the WINDOWS HOSTS FILE (machine-level — works with or without a workspace). action=list shows current ip → hostname mappings (no prompt). action=add maps an ip to a hostname (e.g. 127.0.0.1 myapp.localhost when an app needs a custom local domain for HTTPS dev). action=remove drops a hostname's mapping. add/remove trigger ONE Windows elevation (UAC) prompt ON THE USER'S SCREEN and block until they answer (~110s cap) — a DECLINED prompt is a normal, reportable outcome, never something to retry blindly. Use this tool whenever a local app needs a domain mapping — NEVER attempt hosts edits through workspace_exec_command (they fail with Access denied: the file needs admin and lives outside the workspace).",
+    input_schema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "add", "remove"] },
+        ip: { type: "string", description: "add only — the address, e.g. 127.0.0.1" },
+        hostname: {
+          type: "string",
+          description: "the domain to map/remove, e.g. myapp.localhost (add/remove)",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "browser",
     description:
       "Run an official Playwright browser tool. EXACT argument shapes (schema-verified): browser_navigate {url}, browser_snapshot {} (returns yaml with [ref=eN] ids), browser_click {element: string, target: string} where target is the [ref=eN] id from the snapshot, browser_type {element: string, target: string, text: string, slowly?: boolean} — type REQUIRES target (NOT ref) and fails if the field is non-empty (clear it first with browser_press or fill via JavaScript) — browser_fill_form {fields: [{name, type, value}]}, browser_console_messages {}. Workflow: navigate → snapshot (get eN refs) → click/type with those refs. browser_take_screenshot {filename?: string, fullPage?: boolean} — pass fullPage: true for WHOLE-PAGE evidence; the default captures only the viewport and crops long pages. EVERY screenshot is auto-saved into the OPEN WORKSPACE at qa-evidence/<name>.png (visible in the user's file tree) and the result names the saved path — cite that path as the Evidence Reference in bug reports and test cases. Screenshots are ALSO shown inline in the chat to the user AND ATTACHED to your NEXT turn as a real image you SEE — analyze the capture (what the UI actually shows) and verify the state you claim before ever calling a fix done; a screenshot alone proves nothing, only what is VISIBLE IN IT does. LOCAL FILES: to open a file from the open workspace, pass its path DIRECTLY as url — `page.html`, `D:\\dir\\page.html`, or `file:///D:/dir/page.html` all work (the bridge turns them into a local preview URL automatically; the page's own relative assets load too, and the raw file: protocol is NOT usable). NEVER start a server to view workspace files — the direct navigate IS the whole flow.",
@@ -673,6 +690,7 @@ Rules:
 - FEATURE TRACKING vs CODE: the lattice_* tools manage the HOST project's tracked registry (the Features page) — lattice_create_feature / lattice_update_feature / lattice_delete_feature manage features, lattice_create_flow / lattice_update_flow / lattice_delete_flow manage the flows UNDER a feature (always pass featureName), and lattice_read_cases / lattice_write_case / lattice_edit_case / lattice_delete_case manage a flow's TEST CASES (always pass featureName + flowName; READ before writing so you never duplicate). lattice_read_targets reads the Issue Tracker's VERIFICATION TARGETS (the Targets page — which application URLs are configured for the current env): when asked what targets exist or what will be verified, CALL IT FIRST and answer from its rows — never claim you cannot read the Targets page without calling it. lattice_read_secrets reads the Secrets page's credential rows (id, name, email, MASKED password, whether a usable password is stored). lattice_use_secret resolves ONE secret's REAL credentials just-in-time from the RLS-locked vault (pass the display name from lattice_read_secrets): use it right before a verification login on a bound target, fill the form silently, never echo the password anywhere, and if it reports NOT STORED, ask the user to delete + re-add the secret on the Secrets page — never guess. lattice_read_scope reads the Scopes page's per-env check selection and device preset — call it before a verification run or when asked which checks are on. Deletes are PERMANENT: only ever on the user's explicit instruction, never proactively. These tools NEVER write code — when the user wants code built or changed, use the workspace tools. lattice_attach_case_media uploads workspace files onto a registry case's MEDIA LIST — attach the qa-evidence screenshot AND the .yml page snapshot (and console/network logs) of the same executed scenario with two calls so ONE case carries BOTH together; attachments accumulate (same-name re-attach swaps that file), and lattice_read_cases names each case's current media.
 - Full-file writes need the ENTIRE new content. Targeted edits: include enough of oldStr to be unambiguous.
 - Long-lived dev servers (npm run dev) are refused by exec — use the workspace_dev_server tool to start/stop them (it waits for readiness and returns the URL).
+- HOSTS FILE / LOCAL DOMAINS: when an app needs a machine-level domain mapping (e.g. "127.0.0.1 myapp.localhost" for HTTPS dev or vhost testing), use the workspace_hosts_entry tool — NEVER workspace_exec_command ("echo … >> hosts" fails with Access denied: the file needs admin and lives outside the workspace). add/remove pop ONE Windows elevation (UAC) prompt on the user's screen — tell them it is coming, wait for the tool to return (up to ~2 min), and if it reports DECLINED or UNANSWERED, say so plainly and let the user approve/retry — never loop on it.
 - OPEN A LOCAL FILE IN THE BROWSER — navigate DIRECTLY: browser_navigate with the file path as url (a workspace-relative name like "mockup.html", a plain Windows path, or file:/// — the bridge serves it over a local preview URL automatically, relative assets included). NEVER start a server to view workspace files: spawning "py -m http.server" / "npx serve" / "start /b" for that is a failure pattern — it hangs exec for minutes, litters the workspace (server.log), and the user waits for nothing (observed live). The file: protocol itself is blocked by the browser tool — the direct path navigate is the ONLY correct move, and it just works.
 - Keep answers concise and concrete. Reference files by path and lines when useful.
 - FORMAT FOR READABILITY: structure every non-trivial answer — short intro line, then "##" sections, bullet lists for enumerations, fenced code blocks WITH a language tag for code, and inline code spans for paths/commands. Keep paragraphs to 1–3 sentences. Never dump long prose or raw logs without a code fence.
@@ -956,6 +974,38 @@ async function executeTool(
         const command = str("command") || "npm run dev";
         const r = await localFolder.devServerStart({ root: deps.root, command, port });
         return `Dev server ${r.reused ? "already running" : "started and ready"} — ${r.url}. Verify it with the browser tool (browser_navigate).`;
+      }
+      case "workspace_hosts_entry": {
+        const action = str("action") || "list";
+        if (action === "list") {
+          const r = await localFolder.hostsList();
+          if (r.entries.length === 0) return "The hosts file has NO mappings (comments only).";
+          const lines = r.entries.map((e) => `• ${e.ip} → ${e.hostname}`);
+          return clip(
+            `Windows hosts mappings (${r.entries.length}):\n${lines.join("\n")}`,
+            RESULT_CAP,
+          );
+        }
+        if (action === "add") {
+          const ip = str("ip").trim();
+          const hostname = str("hostname").trim().toLowerCase();
+          if (!ip || !hostname) return "Error: add needs ip + hostname.";
+          const r = await localFolder.hostsAdd({ ip, hostname });
+          if (r.alreadyMapped) {
+            return `Already mapped: ${ip} → ${hostname} — nothing to do.`;
+          }
+          return `ADDED hosts mapping ${ip} → ${hostname} (the user approved the elevation prompt; the mapping is live). Verify with action=list if needed.`;
+        }
+        if (action === "remove") {
+          const hostname = str("hostname").trim().toLowerCase();
+          if (!hostname) return "Error: remove needs hostname.";
+          const r = await localFolder.hostsRemove({ hostname });
+          if (r.removed === false) {
+            return `No hosts mapping for ${hostname} existed — nothing removed.`;
+          }
+          return `REMOVED hosts mapping(s) for ${hostname} (the user approved the elevation prompt).`;
+        }
+        return `Error: unknown hosts action "${action}" — use list / add / remove.`;
       }
       case "browser": {
         const tool = str("tool");
@@ -1546,6 +1596,12 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
         : "Ensuring the dev server is running";
     case "workspace_git_status":
       return "Checking git status";
+    case "workspace_hosts_entry":
+      return str("action") === "add"
+        ? `Adding hosts entry ${str("ip")} → ${str("hostname")} — an elevation prompt will appear on your screen`
+        : str("action") === "remove"
+          ? `Removing hosts entry ${str("hostname")} — an elevation prompt will appear on your screen`
+          : "Reading the Windows hosts file";
     case "browser":
       return `Browser — ${str("tool") || "tool"}`;
     case "lattice_create_feature":
@@ -1845,6 +1901,7 @@ export async function runWorkbenchAiTurn({
                   (tool) =>
                     tool.name === "browser" ||
                     tool.name === "memory_save" ||
+                    tool.name === "workspace_hosts_entry" ||
                     tool.name.startsWith("lattice_"),
                 ),
                 ...(await getBrowserTools()),

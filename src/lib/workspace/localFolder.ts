@@ -212,6 +212,31 @@ export const localFolder = {
     return postJson("/api/devserver/stop", { port });
   },
 
+  /** ── Windows hosts file (machine-level, workspace-independent) ──
+   *  The workspace seam refuses paths outside the root and the hosts file
+   *  needs Administrator to write — these routes are the supported path.
+   *  list reads WITHOUT elevation; add/remove fire ONE UAC prompt on the
+   *  user's screen and block until answered (~110s runner cap). 403 =
+   *  declined, 504 = unanswered — postJson throws with the readable
+   *  error the chat tool relays. */
+  async hostsList(): Promise<{ ok: boolean; path: string; entries: { ip: string; hostname: string }[] }> {
+    return postJson("/api/hosts", { action: "list" });
+  },
+
+  async hostsAdd(opts: { ip: string; hostname: string }): Promise<{
+    ok: boolean;
+    added: boolean;
+    alreadyMapped?: boolean;
+    ip: string;
+    hostname: string;
+  }> {
+    return postJson("/api/hosts", { action: "add", ip: opts.ip, hostname: opts.hostname }, AbortSignal.timeout(150_000));
+  },
+
+  async hostsRemove(opts: { hostname: string }): Promise<{ ok: boolean; removed: boolean; hostname: string }> {
+    return postJson("/api/hosts", { action: "remove", hostname: opts.hostname }, AbortSignal.timeout(150_000));
+  },
+
   /** Forward one Playwright MCP browser tool call (navigate/snapshot/click…).
    *  `root` (the open workspace) rides along so the runner saves returned
    *  screenshots inside the user's folder (<root>/qa-evidence/) — without
