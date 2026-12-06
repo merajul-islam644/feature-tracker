@@ -47,6 +47,13 @@ substitutions:
   _VITE_BLOCKS_OIDC_SCOPE: "openid profile"
   _REGION: "us-central1"
   _REPOSITORY: "feature-tracker"
+  # Cloud Run request timeout. The DEFAULT is 60 s — a long streaming AI
+  # model call (a workbench turn with the full agent ledger can legitimately
+  # run for minutes) gets killed by the platform mid-stream, which showed up
+  # as "works locally, dies sometimes in prod". 600 s covers the longest
+  # model turn and matches the client's 600 s streaming fetch leash. Max
+  # allowed by Cloud Run: 3600s.
+  _CLOUD_RUN_TIMEOUT: "600s"
   # Local-agent bridge defaults. AGENT_BRIDGE_TOKEN must be set in
   # the Block portal trigger substitutions — never put a real token
   # here (this file is git-tracked). The agent the user runs on
@@ -148,7 +155,8 @@ steps:
             --image="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/feature-tracker:${BRANCH_NAME##*/}-${SHORT_SHA}-${BUILD_ID}" \
             --region="${_REGION}" \
             --platform=managed \
-            --allow-unauthenticated
+            --allow-unauthenticated \
+            --timeout="${_CLOUD_RUN_TIMEOUT}"
         else
           echo "_SERVICE not set — skipping Cloud Run deploy"
         fi
