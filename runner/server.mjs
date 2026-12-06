@@ -1948,6 +1948,199 @@ app.post("/api/devserver/stop", async (req, res) => {
   res.json({ ok: true, stopped: true });
 });
 
+// ── Windows hosts file (the AI's local-domain gate) ─────────────────────
+// The workspace seam refuses any path outside the open root, and the hosts
+// file needs Administrator to write — so `echo … >> hosts` through exec
+// dies with "Access denied" and a file-tool write is unreachable (both
+// walls live-verified). This route is the SUPPORTED path for mapping a
+// local domain (e.g. 127.0.0.1 myapp.localhost for HTTPS dev):
+//   • list   — no elevation: Users may READ the hosts file.
+//   • add    — idempotent; fires ONE UAC prompt on the USER'S screen and
+//              blocks until they answer (110s cap so the client's 120s
+//              postJson leash holds).
+//   • remove — the same elevation path, then verified by re-reading.
+// The elevated payload travels base64-encoded (-EncodedCommand) so no
+// shell-quoting layer can mangle it; ip/hostname are regex-validated
+// BEFORE they are placed into the script, so neither can carry quotes,
+// backticks or separators into PowerShell.
+const HOSTS_PATH = path.join(
+  process.env.SystemRoot ?? "C:\\Windows",
+  "System32",
+  "drivers",
+  "etc",
+  "hosts",
+);
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function isValidHostsIp(ip) {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    return ip.split(".").every((octet) => Number(octet) <= 255);
+  }
+  return ip.includes(":") && /^[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){1,7}$/i.test(ip);
+}
+
+async function readHostsEntries() {
+  try {
+    const text = await readFile(HOSTS_PATH, "utf8");
+    const entries = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      const parts = line.split(/\s+/);
+      if (parts.length < 2) continue;
+      const [ip, ...hostnames] = parts;
+      for (const hostname of hostnames) {
+        entries.push({ ip, hostname: hostname.toLowerCase() });
+      }
+    }
+    return entries;
+  } catch {
+    return null; // unreadable (exotic ACL) — the route reports honestly
+  }
+}
+
+/** Run one elevated PowerShell payload through UAC. The wrapper child is
+ *  NON-elevated; `Start-Process -Verb RunAs` shows the prompt on the
+ *  user's screen, waits for their answer, and exits with the elevated
+ *  child's code. 1223 = the user DECLINED the prompt; -1 = not answered
+ *  within the cap; -2 = spawn failure. */
+function runElevatedHostsScript(script, timeoutMs = 110_000) {
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  const wrapper =
+    "$ErrorActionPreference='Stop'; try { " +
+    "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden " +
+    "-ArgumentList '-NoProfile','-EncodedCommand','" + encoded + "'; " +
+    "exit $p.ExitCode } catch { exit 1223 }";
+  return new Promise((resolve) => {
+    let settled = false;
+    const child = spawn("powershell.exe", ["-NoProfile", "-Command", wrapper], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(code);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* already gone */ }
+      finish(-1);
+    }, timeoutMs);
+    child.on("exit", (code) => finish(typeof code === "number" ? code : -1));
+    child.on("error", () => finish(-2));
+  });
+}
+
+const HOSTS_ELEVATION_DECLINED =
+  "the elevation prompt was DECLINED — the hosts file needs Administrator approval; tell the user, and retry only if they ask (the prompt appears on THEIR screen)";
+
+app.post("/api/hosts", async (req, res) => {
+  const action = String(req.body?.action ?? "list");
+  if (action === "list") {
+    const entries = await readHostsEntries();
+    if (entries === null) {
+      res.status(500).json({ error: "hosts file could not be read" });
+      return;
+    }
+    res.json({ ok: true, path: HOSTS_PATH, entries });
+    return;
+  }
+  if (!isWinMixin()) {
+    res.status(501).json({ error: "hosts editing is only implemented on Windows" });
+    return;
+  }
+  const hostname = String(req.body?.hostname ?? "").trim().toLowerCase();
+  if (action === "add") {
+    const ip = String(req.body?.ip ?? "").trim();
+    if (!isValidHostsIp(ip)) {
+      res.status(400).json({ error: `invalid IP "${ip}" — pass a valid IPv4/IPv6 address` });
+      return;
+    }
+    if (!HOSTNAME_RE.test(hostname)) {
+      res.status(400).json({ error: `invalid hostname "${hostname}"` });
+      return;
+    }
+    // Already mapped with this ip? No elevation needed to know.
+    const before = await readHostsEntries();
+    if (before === null) {
+      res.status(500).json({ error: "hosts file could not be read" });
+      return;
+    }
+    if (before.some((e) => e.hostname === hostname && e.ip === ip)) {
+      res.json({ ok: true, added: false, alreadyMapped: true, ip, hostname });
+      return;
+    }
+    // Idempotent inside the elevated script too — a parallel edit may have
+    // landed while the prompt sat open.
+    const script =
+      "$ErrorActionPreference='Stop'; " +
+      "$h = Join-Path $env:SystemRoot 'System32\\drivers\\etc\\hosts'; " +
+      `$ip = '${ip}'; $hn = '${hostname}'; ` +
+      "$L = [System.IO.File]::ReadAllLines($h); " +
+      "foreach ($ln in $L) { if ($ln -notmatch '^\\s*#') { $t = $ln -split '\\s+'; if ($t.Length -ge 2 -and $t[0] -eq $ip -and $t -contains $hn) { exit 0 } } }; " +
+      "Add-Content -Path $h -Value ($ip + ' ' + $hn) -Encoding ASCII; exit 0";
+    const code = await runElevatedHostsScript(script);
+    const after = await readHostsEntries();
+    const landed = after !== null && after.some((e) => e.hostname === hostname && e.ip === ip);
+    if (code === 0 && landed) {
+      res.json({ ok: true, added: true, ip, hostname });
+      return;
+    }
+    if (code === 1223) {
+      res.status(403).json({ error: HOSTS_ELEVATION_DECLINED });
+      return;
+    }
+    if (code === -1) {
+      res.status(504).json({ error: "the elevation prompt was not answered in time (~110s) — tell the user to watch for it, then retry once" });
+      return;
+    }
+    res.status(500).json({ error: `elevated hosts edit failed (exit ${code}, landed=${landed})` });
+    return;
+  }
+  if (action === "remove") {
+    if (!HOSTNAME_RE.test(hostname)) {
+      res.status(400).json({ error: `invalid hostname "${hostname}"` });
+      return;
+    }
+    const before = await readHostsEntries();
+    if (before === null) {
+      res.status(500).json({ error: "hosts file could not be read" });
+      return;
+    }
+    if (!before.some((e) => e.hostname === hostname)) {
+      res.json({ ok: true, removed: false, alreadyAbsent: true, hostname });
+      return;
+    }
+    // Keep every line whose non-comment tokens do NOT map this hostname
+    // (first token must look like an address so prose lines stay intact).
+    const script =
+      "$ErrorActionPreference='Stop'; " +
+      "$h = Join-Path $env:SystemRoot 'System32\\drivers\\etc\\hosts'; " +
+      `$hn = '${hostname}'; ` +
+      "$K = @(Get-Content $h) | Where-Object { $t = ($_ -replace '#.*$','') -split '\\s+' | Where-Object { $_ }; -not ($t.Count -ge 2 -and $t[0] -match '^[0-9a-fA-F.:]+$' -and ($t | Select-Object -Skip 1) -contains $hn) }; " +
+      "[System.IO.File]::WriteAllLines($h, $K); exit 0";
+    const code = await runElevatedHostsScript(script);
+    const after = await readHostsEntries();
+    const gone = after !== null && !after.some((e) => e.hostname === hostname);
+    if (code === 0 && gone) {
+      res.json({ ok: true, removed: true, hostname });
+      return;
+    }
+    if (code === 1223) {
+      res.status(403).json({ error: HOSTS_ELEVATION_DECLINED });
+      return;
+    }
+    if (code === -1) {
+      res.status(504).json({ error: "the elevation prompt was not answered in time (~110s) — tell the user to watch for it, then retry once" });
+      return;
+    }
+    res.status(500).json({ error: `elevated hosts edit failed (exit ${code}, gone=${gone})` });
+    return;
+  }
+  res.status(400).json({ error: `unknown hosts action "${action}" — use list / add / remove` });
+});
+
 function isWinMixin() {
   return process.platform === "win32";
 }
