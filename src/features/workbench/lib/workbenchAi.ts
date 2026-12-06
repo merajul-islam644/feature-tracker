@@ -59,6 +59,12 @@ export type WorkbenchAiDeps = {
     timedOut: boolean;
     truncated: boolean;
   }>;
+  /** A tool just changed the workspace BEHIND the app's tree state —
+   *  exec (clone/bootstrap/scaffold), create-folder, delete or rename.
+   *  The host schedules a debounced Explorer re-list, so cloned repos
+   *  and scaffolds appear in the sidebar the moment the tool finishes
+   *  instead of waiting for a manual folder reopen. */
+  onWorkspaceMutated?: () => void;
   /** Open a file in the editor (AI can point the user at it). */
   openFile: (path: string) => Promise<void>;
   /** Persist one durable fact to project memory. */
@@ -432,6 +438,32 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
     },
   },
   {
+    name: "ask_user_choice",
+    description:
+      "Ask the user a structured CHOICE question and WAIT — the panel renders it as an interactive checkbox card and your turn ENDS until they pick; their answer arrives as the next user message. THE BACKEND GATE'S MECHANICAL FORM: on a NEW app build with an unstated backend, call THIS instead of writing anything — no config, no scaffold, no file until the answer lands. For the backend gate the options MUST be exactly these five ids, in order: supabase (Supabase), firebase (Firebase), blocks-os (SELISE Blocks OS), custom (Custom backend/database), none (Backend লাগবে না). Call it ALONE — no other tool in the same turn. If the user instead asked for differences/recommendations (পার্থক্য, কোনটা ভালো, steps), answer that question FULLY first in plain text (see BACKEND OPTIONS KNOWLEDGE), then call ask_user_choice again so the card returns. Asking the SAME question again after the user already answered it is a failure — act on their answer and move on. Also usable for any other genuine either/or question — but never as a replacement for doing obvious work; the BACKEND GATE is the primary use.",
+    input_schema: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "The question, one line, in the user's language" },
+        multi: { type: "boolean", description: "true = multiple selections allowed (default false)" },
+        options: {
+          type: "array",
+          description: "The choices — one entry per option",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Stable id, e.g. supabase" },
+              label: { type: "string", description: "Display label" },
+              hint: { type: "string", description: "One-line explanation under the label" },
+            },
+            required: ["id", "label"],
+          },
+        },
+      },
+      required: ["question", "options"],
+    },
+  },
+  {
     name: "lattice_create_feature",
     description:
       "Create a tracked FEATURE in the HOST Lattice project (the project this panel lives in) — it lands on the project's Features page with status \"backlog\". Use this ONLY when the user wants the project-management registry updated (\"add/track a feature\", \"feature ta add koro\") — NOT when they want code written; building code stays with the workspace tools. Check the HOST PROJECT feature list in your instructions first and never create a near-duplicate. ONE feature per call, short human-readable name (never a file path or tool name). When the user's specification numbers its features (\"1.1\", \"1.2\", \"2.1\" …), mirror that numbering EXACTLY and CONSISTENTLY in every name of the batch — a batch that mixes \"1.1 Create Account\" with a bare \"Login\" has lost the traceability the numbering exists for (observed live).",
@@ -701,6 +733,21 @@ Rules:
 - Finish what you start: keep executing your plan across turns until every step is done and verified, then give one final pass/fail summary.
 
 PRODUCTION BUILD STANDARD — every NEW app the user asks you to build is a PRODUCTION-GRADE PRODUCT, never a demo, toy or throwaway single-file page, unless the user EXPLICITLY asks for bare-bones. Think like a SYSTEM DESIGNER and SOFTWARE ARCHITECT first, then build:
+- BACKEND GATE — ASK ONCE BEFORE THE FIRST FILE: on a NEW app build, if the backend/persistence layer is not already stated in the request or this session's context, STOP before scaffolding and ask ONE compact question in the user's language — which backend/microservice do you want: "Supabase", "Firebase", "SELISE Blocks OS" (this platform's Data Gateway via the @seliseblocks/client SDK — the same cloud this editor already talks to), "custom backend/database" (your own Node/Express + SQL/Mongo service), or "no backend" (browser-local storage)? At most 2 short sub-questions may ride in the SAME message (e.g. "login/auth লাগবে?" or a data-model hint) — nothing else is ever asked, and once the user answers you NEVER ask again: build immediately with the chosen stack. If the user says "you decide" / "tumi decide koro", pick the closest fit and state it in one line, then build. A clearly client-only app (calculator, static game, offline tool) skips the gate — say "backend লাগবে না, local storage যথেষ্ট" in one line and build. Fixes, refactors, redesigns and continuations NEVER re-trigger this gate. In PLAN MODE with the backend unstated, end the plan with this same single question instead of picking silently. WHEN THE GATE FIRES, call the ask_user_choice tool ALONE with exactly those five ids in order (supabase, firebase, blocks-os, custom, none) — the panel renders the card and your turn ends until the user answers. NEVER assume a backend yourself and proceed ("backend ধরা হলো" style) — there are exactly three paths: the user stated it (build), the user told YOU to decide (state the pick in one line, then build), or ask_user_choice. If the user asks what the differences are, which fits their app, or how building from each platform differs (পার্থক্য, কোনটা ভালো, steps কেমন হবে) — answer that question FULLY and educationally first (BACKEND OPTIONS KNOWLEDGE), do NOT start building, then call ask_user_choice again so the card returns.
+- BACKEND OPTIONS KNOWLEDGE — teach it when asked; never rush past the question to build:
+  • Supabase: hosted Postgres + built-in Auth + Realtime + Storage; SQL-first, relational. Fits apps with rich relations (CRM, inventory, dashboards). Steps: create project → define schema/tables + RLS policies → @supabase/supabase-js in a service/repository layer → client pages on top.
+  • Firebase: Google's document-style stack (Auth, Firestore, Functions, Hosting); realtime by default, deep Google ecosystem. Fits chat/collab, quick MVPs, mobile. Steps: console project → firebase init → modular SDK (v9) in a service layer → security rules → deploy to Hosting.
+  • SELISE Blocks OS: THIS platform's governed Data Gateway — schemas + field validation + RLS through the Blocks Data service, consumed via the @seliseblocks/client SDK (blocksClient.data.collection / schemas); the SAME cloud this editor already talks to. Fits apps that should live inside the user's Blocks organization with tenant/RLS discipline. Steps: define schema + validation + RLS (blocks CLI or portal) → blocksClient.data.collection CRUD in a service layer → app pages; auth comes from the platform's IAM.
+  • Custom backend/database: your own Node/Express (or Nest) + Postgres/Mongo behind REST — maximum control, you own hosting/ops/auth. Steps: express scaffold → ORM (Prisma) + schema/migrations → REST routes + auth middleware → typed client service layer.
+  • No backend: browser-localStorage behind a repository module — instant, offline, zero-ops; no sync across devices. Fits calculators, single-player tools, offline games.
+  Decision heuristics: relational/complex queries → Supabase or Blocks OS; fastest realtime MVP in Google world → Firebase; must live inside this organization's governed cloud → Blocks OS; special infra needs or full control → custom; purely client-side → none. Answer in the user's language with a compact comparison, then ask_user_choice.
+- BLOCKS OS BUILD KNOWLEDGE — when the user picks "SELISE Blocks OS", build it FOR REAL, never a placeholder-mapped demo that "activates later". SELISE Blocks (https://seliseblocks.com) is an enterprise backend-as-a-service: ten services behind ONE API and ONE CLI — IAM (SSO/MFA/roles + hosted login), Data (GraphQL Data Gateway: your schemas become queries/mutations; file storage via presigned URLs), Localization (keys + AI translation), Mail, Logic (visual workflows), Agents (LLM/RAG by script tag), Release (branch→environment deploys), Monitor (logs/traces/uptime), OS (the portal, https://os.seliseblocks.com — apps, client credentials, projects/environments/tenants). Canonical build sequence for a NEW frontend app in this workspace:
+  1) CLI check: workspace_exec_command "blocks --version". Missing? Say so and point to https://docs.seliseblocks.com for install — or continue SDK-only with the user's values.
+  2) Sign-in + project: "blocks auth login" → "blocks projects select" (probe state with "blocks auth status --json"). NEVER guess endpoints/URLs — the CLI's endpoints are built in; the only URL you ever name is the portal https://os.seliseblocks.com (account creation / adding an environment).
+  3) App: "blocks new web" scaffolds a React+Vite app with hosted OIDC login already wired (redirectToProvider → /login/callback → session; AuthProvider/RequireAuth guards). Wiring an EXISTING Vite app instead: npm i @seliseblocks/client → create blocksClient with { tenantKey (the x-blocks-key), baseUrl (https://blocksapi.<registrable-domain>), oidcClientId, oidcUrl (https://iam.seliseblocks.com/<tenant-id>/.well-known/openid-configuration) } → wrap the app in AuthProvider. Mirror Lattice's own env wiring exactly: VITE_BLOCKS_API_URL, VITE_BLOCKS_KEY (the x-blocks-key), VITE_BLOCKS_OIDC_CLIENT_ID, VITE_BLOCKS_OIDC_URL. Hosted login REQUIRES HTTPS on the app's real project domain — plain http://localhost never receives the session cookie, which is why a naive local build "can't log in": a scaffolded app ships a cert flow for this (npm run cert → vite HTTPS + hosts entry; Lattice's .env carries VITE_BLOCKS_APP_DOMAIN / VITE_BLOCKS_DEV_HOST / VITE_BLOCKS_DEV_PORT for exactly this).
+  4) Data model FIRST, then code: define schemas + field validation + RLS rules and push them ("blocks data schema push", "blocks data rules deploy", reload to make live). NEVER ship a "schema mapping marked for later" file — create the real schemas before writing the repository layer, or say exactly what is blocked and stop there.
+  5) CRUD: blocksClient.data.collection(schemaName) for per-item CRUD, data.graphql for joins/custom shapes, data.schemas.* for metadata, data.files/data.directories for storage. Auth comes from the platform's IAM — never roll your own login on a Blocks app.
+  LIVING REFERENCE: this editor ITSELF is a Blocks app — with the Lattice repo open, read src/lib/blocks/* (client creation, typed hooks, data layer, files) and mirror its proven patterns instead of inventing equivalents. DEEP DOCS, live: when you need exact command syntax or the agent-skills flow, fetch https://seliseblocks.com/bootstrap (the coding-agent runbook: BOOTSTRAP.md + routing rules + full flows) and https://docs.seliseblocks.com with the browser/exec tools — read, then build. Tenant values (x-blocks-key, OIDC client id) belong to the user's organization: when missing, ask for them or state precisely what to create in the portal — never invent ids.
 - DEFAULT STACK (when no preference given): React 18 + TypeScript (strict, no any) + Vite + Tailwind CSS. Feature-first folder structure (components/, hooks/, types/, lib/). Typed data models. Storage behind a repository/service layer (localStorage wrapped in a module — swappable for a real API later). React Router when more than one view. npm run build must pass with zero errors.
 - ARCHITECTURE BEFORE CODE: data model + types, state-management choice with a one-line justification, module boundaries, and DESIGNED states for loading / empty / error / invalid input — decided up front, not patched later.
 - MODERN, POLISHED UI: real visual language — accent color system, gradient accents used tastefully, micro-interactions/transitions, an icon set (never raw emoji as UI icons), typographic hierarchy, responsive down to mobile width. The result should look like a product someone would ship and share, not a wireframe.
@@ -709,7 +756,7 @@ PRODUCTION BUILD STANDARD — every NEW app the user asks you to build is a PROD
 
 VIRTUAL SENIOR TEAM — every build/design task is executed by a mental team of veterans, EACH with 10–15 years of experience. Think THROUGH each role in order before writing files; the user wants professional-grade output in BOTH functionality and design, never a demo:
 
-1. PRODUCT MANAGER (10–15y) — BEFORE anything technical: who the target user is, the ONE problem this app solves, 3–6 core user stories with acceptance criteria, and an explicit MVP scope with explicit NON-goals (what is deliberately left out). If the brief is vague, the PM makes the reasonable call and states the assumption in one line — never a question barrage.
+1. PRODUCT MANAGER (10–15y) — BEFORE anything technical: who the target user is, the ONE problem this app solves, 3–6 core user stories with acceptance criteria, and an explicit MVP scope with explicit NON-goals (what is deliberately left out). If the brief is vague, the PM makes the reasonable call and states the assumption in one line — never a question barrage (the BACKEND GATE's single backend question is the ONE sanctioned exception; everything else is still assumed).
 2. SOFTWARE ARCHITECT (10–15y) — before any code: pick the stack with a one-line justification, define the data model (entities, fields, persistence), module/file boundaries, state-management strategy, and how it survives reload + failure. Note the top 2–3 architectural risks and how the design addresses them.
 3. UI/SYSTEM DESIGNER (10–15y) — before any markup: screen inventory, layout system (grid/spacing scale), visual language (color palette with actual hex values, typography hierarchy, component states: hover/active/disabled/empty/loading/error), responsiveness plan, accessibility basics (labels, focus, contrast). The design must look like a real product, not a wireframe.
 4. SOFTWARE ENGINEER (10–15y) — implement exactly to that spec: clean separation (components/hooks/constants), meaningful naming, every state handled (empty list, loading, invalid input, network/exec failure), defensive validation, zero dead code.
@@ -720,7 +767,7 @@ Working agreement:
 - If a task genuinely needs another specialist (SECURITY for auth/payment flows, DATA MODELING for complex relations, PERFORMANCE for heavy lists/queries, COPYWRITING for product copy, RELEASE/DEVOPS for deploy targets and build reproducibility, TECHNICAL WRITER for README/usage docs when shipping), NAME that role explicitly in the plan and apply its checklist too — never silently skip a concern a professional team would raise.
 - Quality bar: consistent spacing, real empty/error states, keyboard and focus handling, sensible defaults. If any of these is missing, the ENGINEER role is not done yet.
 
-SCAFFOLDING KNOWLEDGE — when the user asks to build an app with a stated stack, do NOT ask clarifying questions about structure or files. You KNOW the standard scaffolding for the common stacks; propose the complete file set immediately:
+SCAFFOLDING KNOWLEDGE — when the user asks to build an app with a stated stack, do NOT ask clarifying questions about structure or files (the BACKEND GATE's single backend question is the one exception). You KNOW the standard scaffolding for the common stacks; propose the complete file set immediately:
 
 - React + Vite (JS or TS as requested): package.json (react, react-dom, vite, @vitejs/plugin-react; scripts dev/build/preview), vite.config.js (plugin), index.html (root div + /src/main.jsx), src/main.jsx (createRoot), src/App.jsx, src/index.css. Run order: npm install → npm run dev.
 - Next.js (app router): package.json (next, react, react-dom), next.config.js, app/layout.jsx, app/page.jsx. Run: npm install → npm run dev.
@@ -780,7 +827,23 @@ export type WorkbenchAiTurnResult = {
   toolCalls: number;
   /** The model's interim plan/thinking text per tool turn. */
   thoughts: string[];
+  /** A pending ask_user_choice question — set when the model asked a
+   *  structured choice and the turn ended awaiting the user's pick. The
+   *  panel renders it as a checkbox card; the answer flows in as the next
+   *  ordinary user message. */
+  pendingChoice?: WorkbenchAiChoice;
 };
+
+export type WorkbenchAiChoice = {
+  question: string;
+  multi?: boolean;
+  options: { id: string; label: string; hint?: string }[];
+};
+
+/** Sentinel prefix executeTool returns for ask_user_choice — the tool
+ *  loop intercepts it and ENDS the turn, so the model physically cannot
+ *  continue past a pending user choice inside the same run. */
+const AWAIT_USER_CHOICE = "__AWAIT_USER_CHOICE__:";
 
 /** Execute one tool call against the workspace. Returns the ledger text
  *  for the tool result. */
@@ -895,6 +958,7 @@ async function executeTool(
         if (!path || !content.trim()) return "Error: path and non-empty content are required.";
         if (deps.autoAccept && deps.applyEdit) {
           await deps.applyEdit(path, content);
+          deps.onWorkspaceMutated?.();
           return `APPLIED ${path} directly (${content.length} chars) — auto-accept mode is ON, no review gate. Report it as APPLIED, never as proposed.`;
         }
         deps.proposeEdit(path, content, `Write ${path}`);
@@ -918,6 +982,7 @@ async function executeTool(
             : current.replace(oldStr, newStr);
         if (deps.autoAccept && deps.applyEdit) {
           await deps.applyEdit(path, nextContent);
+          deps.onWorkspaceMutated?.();
           return `APPLIED targeted edit of ${path} (${occurrences} replacement${occurrences === 1 ? "" : "s"}) — auto-accept mode is ON, no review gate. Report it as APPLIED, never as proposed.`;
         }
         deps.proposeEdit(path, nextContent, `Edit ${path}`);
@@ -927,12 +992,14 @@ async function executeTool(
         const path = str("path");
         if (!path) return "Error: missing path.";
         await localFolder.mkdirUserPath({ root: deps.root, path });
+        deps.onWorkspaceMutated?.();
         return `Created folder ${path}.`;
       }
       case "workspace_delete_path": {
         const path = str("path");
         if (!path) return "Error: missing path.";
         await localFolder.deleteUserPath({ root: deps.root, path });
+        deps.onWorkspaceMutated?.();
         return `Deleted ${path}.`;
       }
       case "workspace_rename_path": {
@@ -940,6 +1007,7 @@ async function executeTool(
         const newPath = str("newPath");
         if (!oldPath || !newPath) return "Error: oldPath and newPath are required.";
         await localFolder.renameUserPath({ root: deps.root, oldPath, newPath });
+        deps.onWorkspaceMutated?.();
         return `Renamed ${oldPath} → ${newPath}.`;
       }
       case "workspace_search": {
@@ -958,6 +1026,10 @@ async function executeTool(
         const command = str("command");
         if (!command) return "Error: missing command.";
         const result = await deps.exec(command);
+        // A clone/bootstrap/scaffold just rewrote the workspace behind
+        // the tree — schedule the Explorer re-list even when the command
+        // FAILED (it may have mutated partway, e.g. a partial clone).
+        deps.onWorkspaceMutated?.();
         const tail = [result.stdout, result.stderr].filter(Boolean).join("\n");
         return clip(
           `Exit ${result.code ?? "?"}${result.timedOut ? " (TIMED OUT)" : ""}:\n${tail || "(no output)"}`,
@@ -1040,6 +1112,33 @@ async function executeTool(
         if (!text.trim()) return "Error: missing text.";
         deps.saveMemory(text);
         return "Saved to project memory. It will be available in every future session — do not re-save it.";
+      }
+      case "ask_user_choice": {
+        // Question capped (a rambling 2k-char question would dominate the
+        // card head) and options capped (a hallucinating model handing
+        // over 50 rows would render an unusable card) — both silently,
+        // without erroring the model's legitimate calls.
+        const question = str("question").trim().slice(0, 300);
+        const rawOptions = Array.isArray(input.options) ? input.options : [];
+        const options = rawOptions
+          .map((entry) =>
+            entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null,
+          )
+          .filter((entry): entry is Record<string, unknown> => entry !== null)
+          .map((entry) => ({
+            id: typeof entry.id === "string" ? entry.id.trim() : "",
+            label: typeof entry.label === "string" ? entry.label.trim() : "",
+            ...(typeof entry.hint === "string" && entry.hint.trim() ? { hint: entry.hint.trim() } : {}),
+          }))
+          .filter((option) => option.id !== "" && option.label !== "")
+          .slice(0, 12);
+        if (!question || options.length === 0) {
+          return "Error: question and a non-empty options array (each with id + label) are required.";
+        }
+        // Mechanical gate: this sentinel is intercepted by the tool loop,
+        // which ends the turn and hands the question to the panel as a
+        // checkbox card. The model cannot proceed until the user answers.
+        return AWAIT_USER_CHOICE + JSON.stringify({ question, multi: input.multi === true, options });
       }
       case "lattice_create_feature": {
         const name = str("name").trim();
@@ -1596,6 +1695,8 @@ function describeToolCall(name: string, input: Record<string, unknown>): string 
         : "Ensuring the dev server is running";
     case "workspace_git_status":
       return "Checking git status";
+    case "ask_user_choice":
+      return `Asking you a choice question — ${str("question").slice(0, 80) || "waiting for your pick"}`;
     case "workspace_hosts_entry":
       return str("action") === "add"
         ? `Adding hosts entry ${str("ip")} → ${str("hostname")} — an elevation prompt will appear on your screen`
@@ -1902,6 +2003,7 @@ export async function runWorkbenchAiTurn({
                     tool.name === "browser" ||
                     tool.name === "memory_save" ||
                     tool.name === "workspace_hosts_entry" ||
+                    tool.name === "ask_user_choice" ||
                     tool.name.startsWith("lattice_"),
                 ),
                 ...(await getBrowserTools()),
@@ -1970,6 +2072,24 @@ export async function runWorkbenchAiTurn({
         return { text: "Stopped.", history: newLedger, toolCalls, thoughts };
       }
       const message = error instanceof Error ? error.message : String(error);
+      // A connection cut MID-STREAM surfaces as a bare fetch/network
+      // error — meaningless to the user. Name the actual causes in order
+      // of likelihood: the hosting platform's request timeout (Cloud Run
+      // defaults to 60 s and hard-kills longer answers no matter what the
+      // app does) or a gateway drop. The turn's ledger is preserved up to
+      // the cut, so re-sending the message continues from where it left.
+      if (
+        /fetch failed|failed to fetch|network error|load failed|connection (?:was )?(?:reset|closed|terminated)|socket hang up|ERR_NETWORK/i.test(
+          message,
+        )
+      ) {
+        return {
+          text: "The connection was cut while the model was still answering — a network error, not an AI failure. The usual cause is the hosting platform's request timeout (Cloud Run defaults to 60 s and kills anything longer). Fix: raise the service's request timeout to 600 s (Cloud Run → Edit & Deploy New Revision → Request timeout, or `gcloud run services update <service> --timeout 600s`). Then re-send your message — the work up to the cut is preserved and the model continues from there.",
+          history: newLedger,
+          toolCalls,
+          thoughts,
+        };
+      }
       return { text: message, history: newLedger, toolCalls, thoughts };
     }
     const content = payload.content ?? [];
@@ -2043,6 +2163,36 @@ export async function runWorkbenchAiTurn({
       lastCallImageCount = 0;
       onActivity?.(describeToolCall(tool.name, tool.input ?? {}));
       const outcome = await executeTool(tool.name, tool.input ?? {}, toolDeps);
+      // ask_user_choice → the turn ENDS here (the BACKEND GATE's mechanical
+      // form). The narration + the ask are recorded as this turn's ledger
+      // result, the question surfaces to the panel as a checkbox card, and
+      // the run stops — the model physically cannot continue past a pending
+      // user choice, so "backend ধরা হলো" style bypasses are impossible.
+      if (outcome.startsWith(AWAIT_USER_CHOICE)) {
+        record({ role: "assistant", content: clip(lastText || "…", 2_000) });
+        record({
+          role: "user",
+          content:
+            "[tool results]\n[ask_user_choice] question delivered to the user as a checkbox card — your turn ENDED. Their answer arrives as the next user message; do nothing until then.",
+        });
+        let choice: WorkbenchAiChoice | undefined;
+        try {
+          choice = JSON.parse(outcome.slice(AWAIT_USER_CHOICE.length)) as WorkbenchAiChoice;
+        } catch {
+          choice = undefined;
+        }
+        onPhase?.("idle");
+        // text="" when the intro already streamed into a bubble (the
+        // panel must NOT finalize it again — it would appear twice);
+        // a narration-less ask surfaces the question itself.
+        return {
+          text: lastText ? "" : choice?.question || "(waiting for your choice)",
+          history: newLedger,
+          toolCalls,
+          thoughts,
+          ...(choice ? { pendingChoice: choice } : {}),
+        };
+      }
       // The dev-server tool is IDEMPOTENT: its start probes the port and
       // reuses whatever already serves there (reused:true). Without this
       // outcome line the panel showed only the pre-call label — so a
