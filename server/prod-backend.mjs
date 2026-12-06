@@ -1467,6 +1467,21 @@ async function proxyAiChat(req, res) {
       err instanceof Error &&
       /upstream_400/i.test(err.message) &&
       /image/i.test(err.message);
+    // Thinking bound — lockstep with vite.config.ts. The GLM-class gateway
+    // IGNORES budget_tokens and burns the ENTIRE output budget on one
+    // thinking block (stop_reason:max_tokens, zero visible content — the
+    // exact drift that made deployed answers empty while local ones were
+    // fine, because only the dev proxy carried this field). Ask for
+    // thinking DISABLED; on an upstream 400 that names "thinking", retry
+    // once without the field (strict gateways reject the unknown shape).
+    const thinkingBound =
+      !toolChoice || toolChoice.type === "auto"
+        ? { type: "disabled" }
+        : undefined;
+    const isThinkingRejection = (err) =>
+      err instanceof Error &&
+      /upstream_400/i.test(err.message) &&
+      /thinking/i.test(err.message);
 
     // ── SSE streaming passthrough (lockstep with vite.config.ts) ──
     // When the client asks (stream:true), the selected provider streams
@@ -1477,7 +1492,14 @@ async function proxyAiChat(req, res) {
     if (parsed?.stream === true) {
       responseStarted = true;
       clearTimeout(chatTimer);
-      const streamOnce = (withImages) =>
+      // SSE overrides the server's 90s requestTimeout — the connection is
+      // meant to stay open for the life of one long agentic model call
+      // (the same override the verify-runs SSE endpoint uses). Without it
+      // Node destroyed the socket mid-stream at 90s: the live symptom was
+      // long tasks working locally but dying in prod.
+      res.setTimeout(0);
+      req.setTimeout(0);
+      const streamOnce = (withThinking, withImages) =>
         provider.streamChat(
           cfg,
           {
@@ -1490,18 +1512,22 @@ async function proxyAiChat(req, res) {
             ]),
             ...(tools ? { tools } : {}),
             ...(toolChoice ? { tool_choice: toolChoice } : {}),
+            ...(withThinking && thinkingBound ? { thinking: thinkingBound } : {}),
             stream: true,
           },
           res,
           abort.signal,
         );
       try {
-        await streamOnce(true);
+        await streamOnce(true, true);
       } catch (err) {
-        // A text-only model 400s on image blocks — retry once without so
-        // the run degrades to text-only instead of dying.
-        if (isImageRejection(err)) {
-          await streamOnce(false);
+        // Retry ladders (lockstep with vite.config.ts): a strict gateway
+        // 400s the thinking shape; a text-only model 400s on image blocks.
+        // Either way the run degrades gracefully instead of dying.
+        if (isThinkingRejection(err)) {
+          await streamOnce(false, true);
+        } else if (isImageRejection(err)) {
+          await streamOnce(true, false);
         } else {
           throw err;
         }
@@ -1512,12 +1538,15 @@ async function proxyAiChat(req, res) {
     // Provider receives an Anthropic-format body; each provider
     // factory translates to its native wire (or passes through for
     // Anthropic) and returns Anthropic-format JSON.
-    const sendOnce = (withImages) =>
+    const sendOnce = (withThinking, withImages) =>
       provider.sendChat(
         cfg,
         {
           model: cfg.model,
-          max_tokens: 4096,
+          // 16384 — parity with the dev proxy; reasoning models spent
+          // thousands of tokens before any content and 4096 truncated
+          // them mid-answer (content:null, stop max_tokens).
+          max_tokens: 16384,
           system: systemPrompt,
           messages: normalizeTurns([
             ...history,
@@ -1525,16 +1554,19 @@ async function proxyAiChat(req, res) {
           ]),
           ...(tools ? { tools } : {}),
           ...(toolChoice ? { tool_choice: toolChoice } : {}),
+          ...(withThinking && thinkingBound ? { thinking: thinkingBound } : {}),
         },
         abort.signal,
       );
     const upstreamStart = Date.now();
     let response;
     try {
-      response = await sendOnce(true);
+      response = await sendOnce(true, true);
     } catch (err) {
-      if (isImageRejection(err)) {
-        response = await sendOnce(false);
+      if (isThinkingRejection(err)) {
+        response = await sendOnce(false, true);
+      } else if (isImageRejection(err)) {
+        response = await sendOnce(true, false);
       } else {
         throw err;
       }
