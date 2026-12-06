@@ -478,7 +478,19 @@ const AVATAR_TIMEOUT_MS = 65_000;
 //     same story, just at a different layer.
 // 25 s leaves room for the body parse + serialise round trip before any
 // load balancer would reap the request from under the chat client.
-const CHAT_TIMEOUT_MS = 25_000;
+// 45 s (was 25 s): the non-stream path (Issue Tracker assistant) carries
+// the FULL agent ledger now and answers at up to 16384 tokens — typical
+// thinking-disabled calls land in 5–20 s, but long ones died at 25 s
+// (the "sometimes it fails in prod" pattern). Still under Cloud Run's
+// request timeout with overhead to spare.
+const CHAT_TIMEOUT_MS = 45_000;
+// Chat-specific body cap (the shared MAX_BODY_BYTES stays 5 MB for the
+// other routes). A workbench request legitimately carries the full agent
+// ledger PLUS up to 2 vision screenshots (~1.5 MB base64 each) PLUS user
+// attachments — 5 MB cropped that payload and 413'd the whole turn while
+// the identical run succeeded locally (no cap on the dev proxy). 8 MB
+// covers the worst legitimate case with headroom.
+const CHAT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 // requestTimeout: 90 s. Anthropic with max_tokens 4096 + tools can run 30–60 s.
 // SSE endpoint overrides this per-request via res.setTimeout(0) below.
 const REQUEST_TIMEOUT_MS = 90_000;
@@ -1392,7 +1404,7 @@ async function proxyAiChat(req, res) {
 
   try {
     const bodyReadStart = Date.now();
-    const raw = await readBodyCapped(req, MAX_BODY_BYTES);
+    const raw = await readBodyCapped(req, CHAT_MAX_BODY_BYTES);
     bodyReadMs = Date.now() - bodyReadStart;
     const parsed = raw ? safeJsonParse(raw) : {};
     const userText = typeof parsed?.text === "string" ? parsed.text : "";

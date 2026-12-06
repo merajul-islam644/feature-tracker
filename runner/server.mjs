@@ -225,6 +225,16 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
     res.setHeader("Vary", "Origin");
+    // Private Network Access (Chrome): a PUBLIC https page — the DEPLOYED
+    // app — reaching this runner on the user's localhost fires a PNA
+    // preflight that the target server must explicitly opt into. Without
+    // this header Chrome silently blocked every runner call from the
+    // deployed SPA (the "tools work in dev but not in prod" symptom —
+    // a localhost page never triggers PNA, so dev was immune). Echo only
+    // when requested, and only for allowlisted origins — never blanket.
+    if (req.headers["access-control-request-private-network"] === "true") {
+      res.setHeader("Access-Control-Allow-Private-Network", "true");
+    }
   }
   if (req.method === "OPTIONS") {
     res.sendStatus(204);
