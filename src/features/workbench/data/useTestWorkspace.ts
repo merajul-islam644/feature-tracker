@@ -872,9 +872,14 @@ export function useTestWorkspace(project: Project) {
   const contentsRef = useRef<Record<string, string>>({});
   const savedRef = useRef<Record<string, string>>({});
   const rootRef = useRef<string | null>(null);
+  /** Latest paths for refreshTree's change check — the debounce timer in
+   *  the chrome holds an older closure, so the ref (not the state) is
+   *  the truth at call time. */
+  const pathsRef = useRef<string[]>([]);
   useEffect(() => { contentsRef.current = contents; }, [contents]);
   useEffect(() => { savedRef.current = savedContents; }, [savedContents]);
   useEffect(() => { rootRef.current = root; }, [root]);
+  useEffect(() => { pathsRef.current = paths; }, [paths]);
 
   function scheduleAutosave(path: string): void {
     if (!rootRef.current) return;
@@ -1115,17 +1120,24 @@ export function useTestWorkspace(project: Project) {
 
   /** Re-list the workspace from disk WITHOUT the full folder-open side
    *  effects (no contents reset, no binding publish, no toast) — files
-   *  created behind the app's back (the AI's qa-evidence/ screenshots,
-   *  a terminal-touching build) appear in the Explorer the moment this
-   *  runs. A failed re-list keeps the current tree; the next refresh
-   *  retries. */
+   *  created behind the app's back (the AI's exec: clone/bootstrap/
+   *  scaffold, its delete/rename, a terminal-touching build) appear in
+   *  the Explorer the moment this runs. A failed re-list keeps the
+   *  current tree; the next refresh retries. */
   async function refreshTree(): Promise<void> {
-    if (!root || opening) return;
+    // rootRef (not the closure) — the debounce timer in the chrome can
+    // fire a refreshTree captured BEFORE the folder was closed; the ref
+    // is the truth at call time, so a closed workspace never repopulates.
+    const currentRoot = rootRef.current;
+    if (!currentRoot || opening) return;
     try {
       const { tree, exists } = fsaRoot
         ? await listFsaTree(fsaRoot)
-        : await io.listTree({ root });
+        : await io.listTree({ root: currentRoot });
       if (!exists) return;
+      // The folder switched while the list was in flight — the new
+      // folder's own load wins; drop this stale result.
+      if (rootRef.current !== currentRoot) return;
       const found: string[] = [];
       const walk = (nodes: Awaited<ReturnType<typeof localFolder.listTree>>["tree"]) => {
         for (const node of nodes) {
@@ -1134,7 +1146,17 @@ export function useTestWorkspace(project: Project) {
         }
       };
       walk(tree);
-      setPaths(workbenchPathFilter(found.filter((path) => pathSkipReason(path) === null)));
+      const next = workbenchPathFilter(found.filter((path) => pathSkipReason(path) === null));
+      const prev = pathsRef.current;
+      const prevSet = new Set(prev);
+      const changed = prev.length !== next.length || next.some((path) => !prevSet.has(path));
+      if (!changed) return;
+      setPaths(next);
+      // The tree changed, so the SCM view's truth may have too (an AI
+      // clone IS a new repo; a delete can drop the branch's files).
+      // gitTick re-reads branch/history lists — cheap, and unlike a
+      // revision bump it never resets the user's open tabs.
+      setGitTick((tick) => tick + 1);
     } catch {
       /* keep the current tree — a transient runner hiccup must not
          blank the Explorer */
@@ -1700,7 +1722,7 @@ export function useTestWorkspace(project: Project) {
         if (!cancelled) setGitBranch(null);
       });
     return () => { cancelled = true; };
-  }, [root, fsaRoot, revision, runnerOnline]);
+  }, [root, fsaRoot, revision, runnerOnline, gitTick]);
 
   /** `git pull` on the open clone, then a full reload — a pull can add,
    *  remove or rewrite many files at once, so re-walking the tree and

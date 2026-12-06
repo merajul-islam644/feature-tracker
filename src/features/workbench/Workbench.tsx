@@ -9,7 +9,7 @@
 //   • pure helpers live in model/treeModel.
 // This component only wires the three together plus keyboard shortcuts.
 
-import { useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Bot, PanelLeft, X } from "lucide-react";
 import { ActivityBar } from "./components/ActivityBar";
 import { BranchBar } from "./components/BranchBar";
@@ -154,6 +154,40 @@ export function Workbench({ project, variant = "tests" }: {
   const expanded = useMemo(() => new Set(expandedPaths), [expandedPaths]);
   const runnablePaths = useMemo(() => new Set(paths.filter((path) => isRunnableSpecPath(path))), [paths]);
   const language = activePath ? languageOf(activePath) : "plaintext";
+
+  // ── Live Explorer while the AI works ─────────────────────────────
+  // A mutating AI tool (exec: clone/bootstrap/scaffold, delete, rename,
+  // an auto-accepted write) schedules ONE debounced tree re-list, so a
+  // freshly cloned repo shows in the sidebar the moment the tool
+  // finishes — no more folder reopen to see what landed. The window-
+  // focus refresh covers the OTHER behind-the-app writers the tool
+  // hook cannot see: the terminal tab (a PTY has no completion hook)
+  // and external editors.
+  const treeRefreshTimer = useRef<number | null>(null);
+  const lastTreeRefreshAt = useRef(0);
+  const scheduleTreeRefresh = () => {
+    if (treeRefreshTimer.current !== null) window.clearTimeout(treeRefreshTimer.current);
+    treeRefreshTimer.current = window.setTimeout(() => {
+      treeRefreshTimer.current = null;
+      lastTreeRefreshAt.current = Date.now();
+      void ws.refreshTree();
+    }, 400);
+  };
+  useEffect(() => {
+    const onFocus = () => {
+      if (Date.now() - lastTreeRefreshAt.current < 2_000) return;
+      lastTreeRefreshAt.current = Date.now();
+      void ws.refreshTree();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      if (treeRefreshTimer.current !== null) window.clearTimeout(treeRefreshTimer.current);
+    };
+    // ws.root in deps: a root change re-registers with fresh closures;
+    // refreshTree itself no-ops on a closed folder, so a stale call
+    // after close is harmless by construction.
+  }, [ws.root]);
 
   // Bind the store to this project first: it preloads the saved editor  // session (open tabs / active file / expanded folders) from
   // localStorage so a refresh reopens exactly what was open.
@@ -608,6 +642,7 @@ export function Workbench({ project, variant = "tests" }: {
               }
               onApplyEdit={(path, content) => void ws.saveFileContent(path, content)}
               onEvidenceSaved={() => void ws.refreshTree()}
+              onWorkspaceMutated={scheduleTreeRefresh}
               proposals={aiProposals}
               onAcceptAll={() => void acceptAllAiProposals()}
               onRejectAll={rejectAllAiProposals}

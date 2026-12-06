@@ -98,7 +98,7 @@ import { getSelectionText } from "../lib/editorActions";
 import { runWorkbenchAiTurn, type WorkbenchAiContext, type WorkbenchAiTurnResult } from "../lib/workbenchAi";
 import { addMemory, loadMemory, memoryPromptBlock, removeMemory, type AiMemoryEntry } from "../lib/aiMemory";
 import { addSkill, loadSkills, removeSkill, type AiSkill } from "../lib/aiSkills";
-import { loadPlanState, savePlanState } from "../lib/aiPlanStore";
+import { loadPlanState, savePlanState, type AiPendingChoice } from "../lib/aiPlanStore";
 import {
   loadApprovalMode,
   saveApprovalMode,
@@ -359,6 +359,187 @@ function ChatImage({
   );
 }
 
+/** One selectable row of an AI question card (the BACKEND GATE). */
+type AiChoice = { id: string; label: string; hint?: string };
+type AiChoiceSpec = { multi?: boolean; options: AiChoice[]; answeredId?: string };
+
+/** Lenient parse of a ```wb-choices fenced block. Anything malformed →
+ *  null — the renderer then falls back to a plain code box, never a crash. */
+function parseChoiceSpec(raw: string): AiChoiceSpec | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return null;
+    const spec = parsed as { multi?: unknown; options?: unknown; answeredId?: unknown };
+    if (!Array.isArray(spec.options) || spec.options.length === 0) return null;
+    const options = spec.options
+      .filter(
+        (option): option is AiChoice =>
+          !!option &&
+          typeof option === "object" &&
+          typeof (option as AiChoice).id === "string" &&
+          typeof (option as AiChoice).label === "string",
+      )
+      .map((option) => ({
+        id: option.id,
+        label: option.label,
+        ...(typeof option.hint === "string" && option.hint ? { hint: option.hint } : {}),
+      }));
+    if (options.length === 0) return null;
+    return {
+      multi: spec.multi === true,
+      options,
+      ...(typeof spec.answeredId === "string" && spec.answeredId ? { answeredId: spec.answeredId } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Interactive answer card rendered from a ```wb-choices fenced block —
+ *  the BACKEND GATE's options arrive as real clickable rows. One click
+ *  selects (single-select by default; multi when the block says so), the
+ *  send button answers through the NORMAL chat flow, and the chosen ids
+ *  are baked back into the persisted entry (answeredId) so a restored
+ *  session shows the card resolved, not re-askable. A trailing "অন্য
+ *  কিছু" row opens a free-text input — anything the fixed list missed
+ *  (a platform the card doesn't know, a combination, a constraint) can
+ *  still be answered in the user's own words. */
+function ChoiceCard({
+  spec,
+  rawBlock,
+  disabled,
+  onAnswer,
+}: {
+  spec: AiChoiceSpec;
+  rawBlock: string;
+  disabled?: boolean;
+  onAnswer: (answerText: string, rawBlock: string, answeredId: string) => void;
+}) {
+  const [selected, setSelected] = useState<string[]>([]);
+  /** The "অন্য কিছু" row's free text — its pseudo-id rides in `selected`
+   *  like a real option, but the answer text comes from this field. */
+  const [customText, setCustomText] = useState("");
+  /** Double-submit guard: Enter-held-repeat or Enter+click in the same
+   *  tick would fire two send() calls (React state is async) and start
+   *  TWO runs on one answer. One answer ever, per mounted card. */
+  const submittedRef = useRef(false);
+  const CUSTOM_ID = "__custom__";
+  const answered = spec.answeredId ?? "";
+  const answeredIds = answered ? answered.split(",") : [];
+  const customPicked = selected.includes(CUSTOM_ID);
+  const customReady = customPicked && customText.trim().length > 0;
+  const canSend =
+    !answered && !disabled && selected.length > 0 && (!customPicked || customReady);
+  const toggle = (id: string): void => {
+    if (answered || disabled) return;
+    setSelected((prev) =>
+      spec.multi
+        ? prev.includes(id)
+          ? prev.filter((entry) => entry !== id)
+          : [...prev, id]
+        : prev.includes(id)
+          ? []
+          : [id],
+    );
+  };
+  const sendAnswer = (): void => {
+    if (submittedRef.current || !canSend) return;
+    submittedRef.current = true;
+    const picked = spec.options.filter((option) => selected.includes(option.id));
+    const parts: string[] = [];
+    // 500-char cap on the free text — a runaway essay would dominate the
+    // next model turn; the chat box is the right place for long answers.
+    if (customPicked) parts.push(customText.trim().slice(0, 500));
+    for (const option of picked) parts.push(`${option.label}${option.hint ? ` — ${option.hint}` : ""}`);
+    const answerText = parts.join("; ");
+    const answeredId = [...selected].join(",");
+    onAnswer(answerText, rawBlock, answeredId);
+  };
+  const isOn = (id: string): boolean =>
+    answered ? answeredIds.includes(id) : selected.includes(id);
+  return (
+    <div className={`wb-ai-choices${answered ? " done" : ""}`}>
+      {spec.options.map((option) => {
+        const checked = isOn(option.id);
+        return (
+          <button
+            aria-pressed={checked}
+            className={`wb-ai-choice${checked ? " on" : ""}`}
+            disabled={Boolean(answered) || disabled}
+            key={option.id}
+            onClick={() => toggle(option.id)}
+            type="button"
+          >
+            <span aria-hidden="true" className="wb-ai-choice-box">
+              {checked ? <Check size={11} /> : null}
+            </span>
+            <span className="wb-ai-choice-text">
+              <span className="wb-ai-choice-label">{option.label}</span>
+              {option.hint ? <span className="wb-ai-choice-hint">{option.hint}</span> : null}
+            </span>
+          </button>
+        );
+      })}
+      {/* অন্য কিছু — the escape hatch: select it and a free-text input
+          opens so the user can answer beyond the fixed list. */}
+      <button
+        aria-pressed={customPicked || answeredIds.includes(CUSTOM_ID)}
+        className={`wb-ai-choice${isOn(CUSTOM_ID) ? " on" : ""}`}
+        disabled={Boolean(answered) || disabled}
+        onClick={() => toggle(CUSTOM_ID)}
+        type="button"
+      >
+        <span aria-hidden="true" className="wb-ai-choice-box">
+          {isOn(CUSTOM_ID) ? <Check size={11} /> : null}
+        </span>
+        <span className="wb-ai-choice-text">
+          <span className="wb-ai-choice-label">অন্য কিছু</span>
+          <span className="wb-ai-choice-hint">তালিকার বাইরে কিছু হলে নিজে লিখুন</span>
+        </span>
+      </button>
+      {customPicked && !answered && !disabled ? (
+        <div className="wb-ai-choice-custom">
+          <input
+            autoFocus
+            className="wb-ai-choice-custom-input"
+            onChange={(event) => setCustomText(event.target.value)}
+            onKeyDown={(event) => {
+              // IME composition (Bengali/Chinese phonetic typing): Enter
+              // while composing commits the candidate text — it must NOT
+              // submit. Also ignore key-held repeats (double-submit).
+              if (event.nativeEvent.isComposing || event.repeat) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                sendAnswer();
+              }
+            }}
+            placeholder="নিজের উত্তর লিখুন… (যেমন: Appwrite, Mongo Atlas, Django…)"
+            type="text"
+            value={customText}
+          />
+        </div>
+      ) : null}
+      {answered ? (
+        <p className="wb-ai-choices-done">
+          <Check size={12} aria-hidden="true" /> উত্তর দেওয়া হয়েছে
+        </p>
+      ) : (
+        <div className="wb-ai-choices-actions">
+          <button
+            className="wb-ai-choices-send"
+            disabled={!canSend}
+            onClick={sendAnswer}
+            title="Send your selection as the reply"
+            type="button"
+          >
+            <Send size={12} /> উত্তর পাঠান
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function formatChatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString("en-GB", {
     hour: "2-digit",
@@ -380,7 +561,7 @@ function stripLegacyHusk(entries: ChatEntry[]): ChatEntry[] {
  *  (language label + copy button), markdown headings, bullet / numbered
  *  lists, `inline code`, **bold** and [links](url). Plain lines group
  *  into paragraphs. Built for narrow sidebars — compact margins. */
-function renderRich(text: string): ReactNode[] {
+function renderRich(text: string, opts?: { onChoiceAnswer?: (answerText: string, rawBlock: string, answeredId: string) => void; choicesDisabled?: boolean }): ReactNode[] {
   const out: ReactNode[] = [];
   let key = 0;
   const segments = text.split("```");
@@ -390,6 +571,24 @@ function renderRich(text: string): ReactNode[] {
       const newline = segment.indexOf("\n");
       const lang = newline !== -1 ? segment.slice(0, newline).trim() : "";
       const body = newline !== -1 ? segment.slice(newline + 1) : segment;
+      // AI question card (BACKEND GATE): a wb-choices block renders as an
+      // interactive checkbox card instead of a code box. Parse failure or
+      // no handler falls through to the ordinary code box — never a crash.
+      if (lang.toLowerCase() === "wb-choices" && opts?.onChoiceAnswer) {
+        const spec = parseChoiceSpec(body.trim());
+        if (spec) {
+          out.push(
+            <ChoiceCard
+              disabled={opts.choicesDisabled}
+              key={`choices-${key++}`}
+              onAnswer={opts.onChoiceAnswer}
+              rawBlock={body.trim()}
+              spec={spec}
+            />,
+          );
+          return;
+        }
+      }
       out.push(
         <div className="wb-ai-codebox" key={`code-${key++}`}>
           <div className="wb-ai-codebox-head">
@@ -542,7 +741,7 @@ function renderInline(text: string): ReactNode[] {
   return out;
 }
 
-export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, onProposeEdit, onApplyEdit, onExec, onOpenFile, onEvidenceSaved, onClose, proposals, onAcceptAll, onRejectAll, onReview, reviewing }: {
+export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, onProposeEdit, onApplyEdit, onExec, onOpenFile, onEvidenceSaved, onWorkspaceMutated, onClose, proposals, onAcceptAll, onRejectAll, onReview, reviewing }: {
   /** Project id — sessions persist keyed by it. */
   projectId: string;
   /** Absolute workspace root (null = no folder open). */
@@ -568,6 +767,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   /** Files just landed on disk behind the app's back (the AI's
    *  qa-evidence/ screenshots) — the Explorer re-lists so they show. */
   onEvidenceSaved: () => void;
+  /** A mutating tool (exec/clone/delete/rename) finished — the host
+   *  schedules a debounced Explorer re-list so the sidebar stays live. */
+  onWorkspaceMutated?: () => void;
   onClose: () => void;
   /** The AI-proposed file changes awaiting review. */
   proposals: AiProposal[];
@@ -617,6 +819,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  approval card IS the user's pending decision. */
   const [planMode, setPlanMode] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<string | null>(null);
+  /** PENDING USER CHOICE — the ask_user_choice card (the BACKEND GATE's
+   *  mechanical form). The model's turn ended awaiting this pick; it
+   *  persists per project so a reload doesn't lose the question. */
+  const [pendingChoice, setPendingChoice] = useState<AiPendingChoice | null>(null);
   /** APPROVAL MODE — "manual" = edits land as Accept/Reject diff cards;
    *  "auto" = edits write to disk directly, no gate. Persisted per
    *  project so the choice survives reloads. DEFAULT "auto": the gate
@@ -647,16 +853,23 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  pre-hydration default back over the persisted value. */
   const loadedApprovalRef = useRef<AiApprovalMode>("auto");
   /** Same guard for the plan-state persistence. */
-  const loadedPlanRef = useRef<{ planMode: boolean; pendingPlan: string | null }>({
+  const loadedPlanRef = useRef<{ planMode: boolean; pendingPlan: string | null; pendingChoice: AiPendingChoice | null }>({
     planMode: false,
     pendingPlan: null,
+    pendingChoice: null,
   });
   useEffect(() => {
     if (!projectId) return;
-    if (planMode === loadedPlanRef.current.planMode && pendingPlan === loadedPlanRef.current.pendingPlan) return;
-    savePlanState(projectId, { planMode, pendingPlan });
-    loadedPlanRef.current = { planMode, pendingPlan };
-  }, [projectId, planMode, pendingPlan]);
+    if (
+      planMode === loadedPlanRef.current.planMode &&
+      pendingPlan === loadedPlanRef.current.pendingPlan &&
+      pendingChoice === loadedPlanRef.current.pendingChoice
+    ) {
+      return;
+    }
+    savePlanState(projectId, { planMode, pendingPlan, pendingChoice });
+    loadedPlanRef.current = { planMode, pendingPlan, pendingChoice };
+  }, [projectId, planMode, pendingPlan, pendingChoice]);
   useEffect(() => {
     if (!projectId || approvalMode === loadedApprovalRef.current) return;
     saveApprovalMode(projectId, approvalMode);
@@ -899,6 +1112,8 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     const plan = loadPlanState(projectId);
     setPlanMode(plan.planMode);
     setPendingPlan(plan.pendingPlan);
+    setPendingChoice(plan.pendingChoice);
+    loadedPlanRef.current = plan;
     const loadedApproval = loadApprovalMode(projectId);
     loadedApprovalRef.current = loadedApproval;
     setApprovalMode(loadedApproval);
@@ -1183,7 +1398,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     setHistory([]);
     setCreatedAt(Date.now());
     setOpenSection(null);
+    // Fresh chat = fresh context: a gate/plan from the old conversation
+    // would render here with nothing it refers to.
     setPendingPlan(null);
+    setPendingChoice(null);
   }
 
   /** Close a tab. The session itself stays in the registry (close ≠
@@ -1226,6 +1444,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     setEntries([]);
     setHistory([]);
     setOpenSection(null);
+    // Wiped context can't answer a pending question — the card would sit
+    // there referencing a conversation that no longer exists.
+    setPendingPlan(null);
+    setPendingChoice(null);
   }
 
   function exportSession(): void {
@@ -1384,6 +1606,10 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
     // so the model answers conversationally and can't touch files.
     setInput("");
     setMenuOpen(false);
+    // A typed answer supersedes a pending choice card — the user replying
+    // in free text IS the answer (e.g. "supabase diye koro" or a follow-up
+    // differences question). The card goes away either way.
+    setPendingChoice(null);
     if (text.startsWith("/")) {
       // Slash commands drive the UI themselves — no user bubble needed
       // (a /new bubble would be wiped by the reset anyway, and the old
@@ -1504,6 +1730,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             applyEdit: onApplyEdit,
             autoAccept: approvalMode === "auto",
             exec: onExec,
+            onWorkspaceMutated: onWorkspaceMutated,
             openFile: onOpenFile,
             saveMemory: (fact) => {
               setMemory(addMemory(projectId, fact));
@@ -2129,6 +2356,18 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         });
         combinedHistory = [...combinedHistory, ...result.history].slice(-60);
         turnResult = result;
+        // A pending ask_user_choice ENDED the run at the gate — the intro
+        // narration already streamed into its (sealed) bubble when the
+        // model narrated, so finalize ONLY a narration-less ask; then
+        // surface the checkbox card and stop. No continuation: nothing
+        // runs past a pending user choice.
+        if (result.pendingChoice) {
+          sealStreaming();
+          if (result.text) finalize(result.text, Date.now() - turnStart);
+          setHistory((prev) => [...prev, ...result.history].slice(-60));
+          setPendingChoice(result.pendingChoice);
+          break;
+        }
         // Interim narration already streamed live into its own bubble —
         // result.thoughts is the same text; pushing it again would echo.
         const boundHit = /Stopped after \d+ tool turns/.test(result.text);
@@ -2195,6 +2434,31 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   function discardPlan(): void {
     setPendingPlan(null);
     push({ role: "activity", text: "Plan discarded — nothing was executed." });
+  }
+
+  /** Answer an AI question card (BACKEND GATE): bake the chosen ids back
+   *  into the persisted assistant entry (the card then renders resolved —
+   *  including after reloads, because the answeredId lives in the entry
+   *  text itself), and push the composed answer through the NORMAL send()
+   *  flow so the model receives it as an ordinary user reply. */
+  function answerChoiceCard(answerText: string, rawBlock: string, answeredId: string): void {
+    setEntries((prev) =>
+      prev.map((entry) => {
+        if (entry.role !== "assistant" || !entry.text.includes(rawBlock)) return entry;
+        const spec = parseChoiceSpec(rawBlock);
+        if (!spec) return entry;
+        return { ...entry, text: entry.text.replace(rawBlock, JSON.stringify({ ...spec, answeredId })) };
+      }),
+    );
+    void send(answerText);
+  }
+
+  /** Answer the STATE-driven pending choice card (the ask_user_choice
+   *  gate): clear the pending state — the persistence effect saves null —
+   *  and run the composed answer through the normal send() flow. */
+  function answerPendingChoice(answerText: string): void {
+    setPendingChoice(null);
+    void send(answerText);
   }
 
   /** Fresh chat = no messages yet — the messages area then shows a
@@ -2736,7 +3000,7 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             <ChatImage entry={entry} fallbackRoot={root ?? undefined} key={index} />
           ) : (
             <div className={`wb-ai-msg ${entry.role}`} key={index}>
-              {renderRich(entry.text)}
+              {renderRich(entry.text, { choicesDisabled: busy, onChoiceAnswer: answerChoiceCard })}
               {entry.role === "assistant" && entry.streaming ? (
                 <span aria-hidden="true" className="wb-ai-caret" />
               ) : null}
@@ -2780,6 +3044,35 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
           <button className="wb-ai-quick-btn" onClick={() => send("Explain the selected code.")} type="button">Explain</button>
           <button className="wb-ai-quick-btn" onClick={() => send("Refactor the selected code — cleaner, same behavior. Propose the change.")} type="button">Refactor</button>
           <button className="wb-ai-quick-btn" onClick={() => send("Find and fix the problem in the selected code. Propose the fix.")} type="button">Fix</button>
+        </div>
+      ) : null}
+
+      {/* Pending ask_user_choice — the BACKEND GATE's mechanical checkbox
+          card. The model's turn ended awaiting this pick; answering runs
+          the choice through the normal send() flow. */}
+      {pendingChoice && !busy ? (
+        <div className="wb-ai-plan-card wb-ai-choice-gate">
+          <div className="wb-ai-plan-head">
+            <ClipboardList size={13} aria-hidden="true" />
+            <span>{pendingChoice.question}</span>
+            {/* Dismiss — closes the card WITHOUT answering; the run stays
+                paused and the user resumes whenever they type anything. */}
+            <button
+              aria-label="Dismiss this question without answering"
+              className="wb-ai-choice-dismiss"
+              onClick={() => setPendingChoice(null)}
+              title="এখন নয় — card বন্ধ করো (পরে লিখলেই চলবে)"
+              type="button"
+            >
+              <X size={11} />
+            </button>
+          </div>
+          <ChoiceCard
+            key={`gate-${pendingChoice.question}`}
+            onAnswer={(answerText) => answerPendingChoice(answerText)}
+            rawBlock={JSON.stringify(pendingChoice)}
+            spec={{ multi: pendingChoice.multi, options: pendingChoice.options }}
+          />
         </div>
       ) : null}
 
