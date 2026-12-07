@@ -53,6 +53,32 @@ const KEY_PREFIX = "wb-ai-sessions.v1:";
 const MAX_SESSIONS = 20;
 const MAX_ENTRIES = 200;
 
+/** Every valid ChatEntry is an object with a known role and a string
+ *  text. This guard exists because corrupt entries BRICK the panel:
+ *  renderRich splits entry.text, so one text-less / non-object entry
+ *  (from any historical producer bug) crashes the whole interface on
+ *  EVERY reload — the session store keeps serving the poison forever.
+ *  Live-observed: a bug pushed raw strings into entries, they persisted,
+ *  and the panel then crashed before rendering a single message. */
+const CHAT_ENTRY_ROLES: readonly string[] = [
+  "user",
+  "assistant",
+  "activity",
+  "thought",
+  "snapshot",
+  "console",
+  "network",
+  "image",
+];
+function isValidEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const candidate = entry as { role?: unknown; text?: unknown };
+  return (
+    CHAT_ENTRY_ROLES.includes(candidate.role as string) &&
+    typeof candidate.text === "string"
+  );
+}
+
 function storageKey(projectId: string): string {
   return `${KEY_PREFIX}${projectId}`;
 }
@@ -70,7 +96,15 @@ export function loadSessions(projectId: string): AiSession[] {
           typeof session?.title === "string" &&
           Array.isArray(session?.entries),
       )
-      .slice(0, MAX_SESSIONS);
+      .slice(0, MAX_SESSIONS)
+      // Heal persisted corruption at the door: drop invalid entries, keep
+      // the rest of the conversation; a session whose entries all rot is
+      // a husk and goes entirely.
+      .map((session) => ({
+        ...session,
+        entries: session.entries.filter(isValidEntry),
+      }))
+      .filter((session) => session.entries.length > 0);
   } catch {
     return [];
   }
