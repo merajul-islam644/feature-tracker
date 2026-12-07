@@ -2810,6 +2810,8 @@ button.wb-ai-item-main:hover { background: hsl(var(--muted)); }
 .wb-ai-welcome-icon { color: hsl(var(--primary)); opacity: 0.9; }
 .wb-ai-welcome-title { color: hsl(var(--foreground)); font-size: 14.5px; font-weight: 600; margin: 0; }
 .wb-ai-welcome-sub { font-size: 12.5px; line-height: 1.65; margin: 0; max-width: 270px; }
+/* Fresh-chat quick start — the "I want to build something" button. */
+.wb-ai-build-start { margin-top: 14px; }
 
 /* Sessions list + menu extras */
 .wb-ai-menu-info {
@@ -2965,84 +2967,159 @@ button.wb-ai-item-main:hover { background: hsl(var(--muted)); }
 
 /* ── AI question card (BACKEND GATE choices) ──────────────────────────
    Rendered from a ```wb-choices fenced block by AiPanel → ChoiceCard.
-   Rows are checkboxes; the send button pushes the answer through the
-   normal chat flow. Uses the app's shadcn-style HSL tokens. */
+   Rows are checkbox MINI-CARDS — rounded, hover-lift, accent-checked
+   with a springy check pop — inside a capped, thin-scrollbar list so a
+   20-row category card stays usable. The send button is an accent pill.
+   Uses the app's shadcn-style HSL tokens (light + dark safe). */
 .wb-ai-choices {
-  background: hsl(var(--muted) / 0.35);
+  background: hsl(var(--background) / 0.45);
+  border: 1px solid hsl(var(--border) / 0.8);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0;
+  max-height: 340px;
+  overflow-y: auto;
+  padding: 7px;
+}
+.wb-ai-choices::-webkit-scrollbar { width: 6px; }
+.wb-ai-choices::-webkit-scrollbar-track { background: transparent; }
+.wb-ai-choices::-webkit-scrollbar-thumb {
+  background: hsl(var(--border));
+  border-radius: 999px;
+}
+.wb-ai-choices::-webkit-scrollbar-thumb:hover { background: hsl(var(--muted-foreground) / 0.5); }
+.wb-ai-choice {
+  align-items: flex-start;
+  background: hsl(var(--card) / 0.55);
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  margin: 7px 0;
-  overflow: hidden;
-}
-.wb-ai-choice {
-  align-items: center;
-  background: transparent;
-  border: 0;
-  border-bottom: 1px solid hsl(var(--border) / 0.6);
   color: hsl(var(--foreground));
   cursor: pointer;
   display: flex;
-  gap: 8px;
-  padding: 7px 10px;
+  gap: 9px;
+  padding: 8px 10px;
   text-align: left;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.14s ease;
   width: 100%;
 }
 .wb-ai-choice:hover:not(:disabled) {
-  background: hsl(var(--muted));
+  background: hsl(var(--muted) / 0.8);
+  border-color: hsl(var(--primary) / 0.45);
+  transform: translateY(-1px);
 }
+.wb-ai-choice:active:not(:disabled) { transform: translateY(0); }
 .wb-ai-choice:disabled {
   cursor: default;
-  opacity: 0.75;
+  opacity: 0.7;
 }
 .wb-ai-choice-box {
   align-items: center;
+  background: hsl(var(--background));
   border: 1px solid hsl(var(--border));
-  border-radius: 4px;
+  border-radius: 5px;
   color: hsl(var(--primary-foreground));
   display: flex;
   flex: 0 0 auto;
   height: 15px;
   justify-content: center;
+  margin-top: 2px;
+  transition: background 0.14s ease, border-color 0.14s ease;
   width: 15px;
 }
+.wb-ai-choice-box svg {
+  opacity: 0;
+  transform: scale(0.4);
+  transition: opacity 0.15s ease, transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
 .wb-ai-choice.on {
-  background: hsl(var(--primary) / 0.12);
+  background: hsl(var(--primary) / 0.11);
+  border-color: hsl(var(--primary) / 0.55);
+  box-shadow: inset 2px 0 0 hsl(var(--primary));
 }
 .wb-ai-choice.on .wb-ai-choice-box {
   background: hsl(var(--primary));
   border-color: hsl(var(--primary));
 }
+.wb-ai-choice.on .wb-ai-choice-box svg {
+  opacity: 1;
+  transform: scale(1);
+}
 .wb-ai-choice-text {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 .wb-ai-choice-label {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: color 0.14s ease;
 }
+/* Label row holds the label + the Recommended badge side by side. */
+.wb-ai-choice-label-row {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+.wb-ai-choice-badge {
+  background: hsl(var(--primary) / 0.14);
+  border: 1px solid hsl(var(--primary) / 0.45);
+  border-radius: 999px;
+  color: hsl(var(--primary));
+  flex-shrink: 0;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 1px 7px;
+  text-transform: uppercase;
+}
+.wb-ai-choice.on .wb-ai-choice-label { color: hsl(var(--primary)); }
 .wb-ai-choice-hint {
   color: hsl(var(--muted-foreground));
   font-size: 11px;
+  line-height: 1.5;
 }
+/* Send bar — PINNED to the bottom of the scrolling option list: a
+   top-of-list pick never needs a scroll-down to submit. The gradient +
+   blur keep options fading out under the bar instead of showing through. */
 .wb-ai-choices-actions {
+  backdrop-filter: blur(5px);
+  background: linear-gradient(to top, hsl(var(--background)) 60%, hsl(var(--background) / 0));
+  border-top: 1px solid hsl(var(--border) / 0.5);
+  bottom: 0;
   display: flex;
   justify-content: flex-end;
-  padding: 7px 10px;
+  padding: 7px 3px 3px;
+  position: sticky;
+  z-index: 1;
 }
 .wb-ai-choices-send {
   align-items: center;
-  background: hsl(var(--primary));
+  background: linear-gradient(135deg, hsl(var(--primary)), hsl(var(--primary) / 0.8));
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
+  box-shadow: 0 1px 6px hsl(var(--primary) / 0.25);
   color: hsl(var(--primary-foreground));
   cursor: pointer;
   display: flex;
   font-size: 12px;
   font-weight: 600;
   gap: 5px;
-  padding: 5px 10px;
+  padding: 6px 14px;
+  transition: box-shadow 0.14s ease, filter 0.14s ease, transform 0.14s ease;
+}
+.wb-ai-choices-send:hover:not(:disabled) {
+  box-shadow: 0 3px 12px hsl(var(--primary) / 0.4);
+  filter: brightness(1.07);
+  transform: translateY(-1px);
 }
 .wb-ai-choices-send:disabled {
   cursor: default;
@@ -3058,24 +3135,32 @@ button.wb-ai-item-main:hover { background: hsl(var(--muted)); }
 }
 
 /* Choice card — the "অন্য কিছু" free-text row's input */
-.wb-ai-choice-custom {
-  padding: 7px 10px;
-}
+.wb-ai-choice-custom { padding: 4px 3px 2px; }
 .wb-ai-choice-custom-input {
   background: hsl(var(--background));
   border: 1px solid hsl(var(--border));
-  border-radius: 6px;
+  border-radius: 8px;
   color: hsl(var(--foreground));
   font-size: 12px;
-  padding: 6px 9px;
+  padding: 7px 10px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
   width: 100%;
 }
 .wb-ai-choice-custom-input:focus {
   border-color: hsl(var(--primary));
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 0.15);
   outline: none;
 }
 
-/* Choice gate card — dismiss affordance */
+/* Choice gate card — a decision point: soft glow + header underline. */
+.wb-ai-choice-gate {
+  box-shadow: 0 4px 20px hsl(var(--primary) / 0.12);
+}
+.wb-ai-choice-gate .wb-ai-plan-head {
+  border-bottom: 1px solid hsl(var(--primary) / 0.2);
+  margin-bottom: 2px;
+  padding-bottom: 7px;
+}
 .wb-ai-choice-dismiss {
   align-items: center;
   background: transparent;
@@ -3087,6 +3172,7 @@ button.wb-ai-item-main:hover { background: hsl(var(--muted)); }
   flex: 0 0 auto;
   margin-left: auto;
   padding: 3px;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 .wb-ai-choice-dismiss:hover {
   background: hsl(var(--muted));

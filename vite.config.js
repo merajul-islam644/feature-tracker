@@ -87,16 +87,22 @@ function sseEvent(res, event) {
  *  "[tool results]" user entry followed by the next user text), and
  *  Anthropic's Messages API rejects non-alternating messages outright —
  *  merge consecutive same-role entries and lead with a user row so any
- *  provider accepts the shape. */
+ *  provider accepts the shape. Strings concatenate; block arrays append
+ *  (a string side normalizes to a single text block first) so the
+ *  vision attachments on the injected user message survive a merge. */
 function normalizeTurns(messages) {
+    var toBlocks = function (content) {
+        return typeof content === "string" ? [{ type: "text", text: content }] : content;
+    };
     var merged = [];
     for (var _i = 0, messages_1 = messages; _i < messages_1.length; _i++) {
         var message = messages_1[_i];
         var last = merged[merged.length - 1];
         if (last && last.role === message.role) {
-            last.content = typeof last.content === "string" && typeof message.content === "string"
-                ? "".concat(last.content, "\n\n").concat(message.content)
-                : toBlocks(last.content).concat(toBlocks(message.content));
+            last.content =
+                typeof last.content === "string" && typeof message.content === "string"
+                    ? "".concat(last.content, "\n\n").concat(message.content)
+                    : __spreadArray(__spreadArray([], toBlocks(last.content), true), toBlocks(message.content), true);
         }
         else {
             merged.push(__assign({}, message));
@@ -106,14 +112,6 @@ function normalizeTurns(messages) {
         merged.unshift({ role: "user", content: "(conversation context)" });
     }
     return merged;
-}
-/** String ↔ content-block normalization (MIRRORED from vite.config.ts) —
- *  vision attachments ride as Anthropic image blocks; a string side of a
- *  merge normalizes to a single text block first. */
-function toBlocks(content) {
-    return typeof content === "string"
-        ? [{ type: "text", text: content }]
-        : Array.isArray(content) ? content : [];
 }
 /** Pump a byte stream to the client verbatim — the passthrough core. */
 function pipeToRes(body, res) {
@@ -253,22 +251,26 @@ function createAnthropicChatProvider() {
 //     Schema for the function parameter shape).
 function toOpenAiRequest(cfg, body) {
     var _a;
-    // Content blocks → OpenAI parts (MIRRORED from vite.config.ts): image
-    // blocks become data-URL image_url parts (vision models render them;
-    // text-only models 400 — the middleware's image-rejection retry then
-    // strips and re-sends).
+    // Content blocks → OpenAI parts: image blocks become data-URL
+    // image_url parts (vision models render them; text-only models 400 —
+    // the middleware's image-rejection retry then strips and re-sends).
     var toContent = function (content) {
         if (typeof content === "string")
             return content;
-        var blocks = Array.isArray(content) ? content : [];
-        return blocks.map(function (b) {
-            var _a;
-            return b && b.type === "image" && ((_a = b.source) === null || _a === void 0 ? void 0 : _a.type) === "base64"
-                ? { type: "image_url", image_url: { url: "data:".concat(b.source.media_type, ";base64,").concat(b.source.data) } }
-                : { type: "text", text: typeof b.text === "string" ? b.text : "" };
+        return content.map(function (block) {
+            var _a, _b;
+            return block.type === "image" && ((_a = block.source) === null || _a === void 0 ? void 0 : _a.type) === "base64"
+                ? {
+                    type: "image_url",
+                    image_url: { url: "data:".concat(block.source.media_type, ";base64,").concat(block.source.data) },
+                }
+                : { type: "text", text: (_b = block.text) !== null && _b !== void 0 ? _b : "" };
         });
     };
-    var openaiMessages = body.messages.map(function (m) { return ({ role: m.role, content: toContent(m.content) }); });
+    var openaiMessages = body.messages.map(function (m) { return ({
+        role: m.role,
+        content: toContent(m.content),
+    }); });
     if (body.system) {
         openaiMessages.unshift({ role: "system", content: body.system });
     }
@@ -560,7 +562,7 @@ function aiChatProxy(_env) {
         configureServer: function (server) {
             var _this = this;
             server.middlewares.use("/api/ai/chat", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var headerValue, providerId, cfg, provider, abort, disconnected, chunks, chunk, e_1_1, raw, parsed, userText, systemPrompt, tools, rawToolChoice, toolChoice, thinkingBound, makeBody, doChat, isThinkingRejection, isImageRejection, runTurn, history_1, images, userContent, response, err_1;
+                var headerValue, providerId, cfg, provider, abort, disconnected, chunks, chunk, e_1_1, raw, parsed, userText_1, systemPrompt_1, tools_1, rawToolChoice, toolChoice_1, history_1, images, userContent_1, thinkingBound_1, makeBody, isThinkingRejection, isImageRejection, err_1, response, err_2, err_3;
                 var _a, req_1, req_1_1;
                 var _b, e_1, _c, _d;
                 return __generator(this, function (_e) {
@@ -579,9 +581,6 @@ function aiChatProxy(_env) {
                             // Middleware revision marker — tells a running page (and the
                             // developer) whether the config change that shaped the upstream
                             // request is actually live, no server-log access required.
-                            // MIRRORED from vite.config.ts — this compiled file shadows the
-                            // .ts for the Vite dev server (Vite resolves vite.config.js
-                            // FIRST), so both files must carry the same middleware changes.
                             res.setHeader("x-ai-proxy-rev", "vision-1");
                             providerId = headerValue("x-ai-chat-provider") || "anthropic";
                             cfg = {
@@ -607,7 +606,7 @@ function aiChatProxy(_env) {
                             });
                             _e.label = 1;
                         case 1:
-                            _e.trys.push([1, 17, , 18]);
+                            _e.trys.push([1, 33, , 34]);
                             chunks = [];
                             _e.label = 2;
                         case 2:
@@ -645,50 +644,37 @@ function aiChatProxy(_env) {
                         case 13:
                             raw = Buffer.concat(chunks).toString("utf8");
                             parsed = raw ? JSON.parse(raw) : {};
-                            userText = typeof (parsed === null || parsed === void 0 ? void 0 : parsed.text) === "string" ? parsed.text : "";
-                            systemPrompt = typeof (parsed === null || parsed === void 0 ? void 0 : parsed.system) === "string"
+                            userText_1 = typeof (parsed === null || parsed === void 0 ? void 0 : parsed.text) === "string" ? parsed.text : "";
+                            systemPrompt_1 = typeof (parsed === null || parsed === void 0 ? void 0 : parsed.system) === "string"
                                 ? parsed.system
                                 : "You are the AI Assistant inside an Issue Tracker. Help the user understand their verification runs, issues, and configuration. Be concise. Two URL-handling paths exist: (1) if the user names a URL that is NOT in their configured targets and wants it VERIFIED (checks run, issues recorded), call verify_live_url; (2) if the user wants to SEE or INTERACT with a page live (open, show, click, snapshot, screenshot, inspect), call the browser_* tools — they drive a real headed Playwright browser through the official Playwright MCP server, and their results include element refs you can click next turn. When the user mentions Playwright explicitly, always prefer the browser_* tools.";
-                            tools = Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.tools)
+                            tools_1 = Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.tools)
                                 ? parsed.tools
                                 : undefined;
                             rawToolChoice = parsed === null || parsed === void 0 ? void 0 : parsed.tool_choice;
-                            toolChoice = rawToolChoice &&
+                            toolChoice_1 = rawToolChoice &&
                                 typeof rawToolChoice === "object" &&
                                 typeof rawToolChoice.type === "string" &&
                                 ["any", "auto", "tool"].includes(rawToolChoice.type)
                                 ? rawToolChoice
                                 : undefined;
-                            // Conversation history — relayed VERBATIM, shape-validated
-                            // only (MIRRORED from vite.config.ts). The workbench agent
-                            // loop sends its full text ledger here (file reads up to
-                            // ~24k chars/entry). The old last-8 × 2000-char cap
-                            // destroyed that context AT THE PROXY — root cause of the
-                            // re-read loops and "lost earlier context" failures.
                             history_1 = Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.history)
-                                ? parsed.history
-                                    .filter(function (m) {
+                                ? parsed.history.filter(function (m) {
                                     return !!m &&
                                         (m.role === "user" || m.role === "assistant") &&
                                         typeof m.content === "string" &&
                                         m.content.trim() !== "";
                                 })
                                 : [];
-                            // Vision attachments — MIRRORED from vite.config.ts: the
-                            // workbench engine attaches screenshot bytes it just saved
-                            // (base64). They ride OUT-OF-BAND of the string ledger and
-                            // inject as image blocks on the CURRENT user message only —
-                            // the model sees each capture exactly once. Validated +
-                            // capped (3 images, 2 MB base64 each).
                             images = Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.images)
                                 ? parsed.images
-                                    .filter(function (img) { return !!img && typeof img === "object"; })
-                                    .map(function (img) {
-                                    return {
-                                        mediaType: typeof (img && img.mediaType) === "string" ? img.mediaType : "image/png",
-                                        data: typeof (img && img.data) === "string" ? img.data : "",
-                                    };
+                                    .filter(function (img) {
+                                    return !!img && typeof img === "object";
                                 })
+                                    .map(function (img) { return ({
+                                    mediaType: typeof img.mediaType === "string" ? img.mediaType : "image/png",
+                                    data: typeof img.data === "string" ? img.data : "",
+                                }); })
                                     .filter(function (img) {
                                     return /^image\/(png|jpe?g|webp|gif)$/i.test(img.mediaType) &&
                                         img.data.length > 0 &&
@@ -696,73 +682,84 @@ function aiChatProxy(_env) {
                                 })
                                     .slice(0, 3)
                                 : [];
-                            userContent = images.length === 0
-                                ? userText
-                                : __spreadArray(__spreadArray([], (userText ? [{ type: "text", text: userText }] : []), true), images.map(function (img) {
-                                    return {
-                                        type: "image",
-                                        source: { type: "base64", media_type: img.mediaType, data: img.data },
-                                    };
-                                }), true);
-                            // Thinking directive — MIRRORED from vite.config.ts: this
-                            // gateway (Anthropic-compat, GLM) IGNORES budget_tokens —
-                            // a "enabled"+6144 request still burned all 16384 output
-                            // tokens on one thinking block (stop_reason:max_tokens,
-                            // zero visible content, "(no response)" after 3-6
-                            // minutes). Ask for thinking DISABLED instead; if the
-                            // upstream rejects the unknown shape, runTurn retries
-                            // ONCE without the field so chat keeps working either way.
-                            thinkingBound = !toolChoice || toolChoice.type === "auto"
+                            userContent_1 = images.length === 0
+                                ? userText_1
+                                : __spreadArray(__spreadArray([], (userText_1 ? [{ type: "text", text: userText_1 }] : []), true), images.map(function (img) { return ({
+                                    type: "image",
+                                    source: { type: "base64", media_type: img.mediaType, data: img.data },
+                                }); }), true);
+                            thinkingBound_1 = !toolChoice_1 || toolChoice_1.type === "auto"
                                 ? { type: "disabled" }
                                 : undefined;
                             makeBody = function (withThinking, withImages) {
                                 if (withImages === void 0) { withImages = true; }
-                                return __assign(__assign(__assign(__assign({ model: cfg.model,
-                                // 16384 — reasoning models (MiniMax-M3) spend thousands of
-                                // tokens thinking before any content; 4096 truncated them
-                                // mid-thought, returning content:null with stop max_tokens.
-                                max_tokens: 16384, system: systemPrompt, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [{ role: "user", content: withImages ? userContent : userText }], false)) }, (tools ? { tools: tools } : {})), (toolChoice ? { tool_choice: toolChoice } : {})), (withThinking && thinkingBound ? { thinking: thinkingBound } : {})));
+                                return (__assign(__assign(__assign({ model: cfg.model, 
+                                    // 16384 — reasoning models (MiniMax-M3) spend thousands of
+                                    // tokens thinking before any content; 4096 truncated them
+                                    // mid-thought, returning content:null with stop max_tokens.
+                                    max_tokens: 16384, system: systemPrompt_1, messages: normalizeTurns(__spreadArray(__spreadArray([], history_1, true), [
+                                        { role: "user", content: withImages ? userContent_1 : userText_1 },
+                                    ], false)) }, (tools_1 ? { tools: tools_1 } : {})), (toolChoice_1 ? { tool_choice: toolChoice_1 } : {})), (withThinking && thinkingBound_1 ? { thinking: thinkingBound_1 } : {})));
                             };
-                            doChat = function (body) {
-                                if ((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true) {
-                                    return provider.streamChat(cfg, __assign(__assign({}, body), { stream: true }), res, abort.signal);
-                                }
-                                return provider.sendChat(cfg, body, abort.signal);
-                            };
-                            // Lenient gateways accept `thinking` and ignore it; strict
-                            // ones 400 on the unknown shape — the Anthropic provider
-                            // embeds "upstream_400: …thinking…" in that error.
                             isThinkingRejection = function (err) {
                                 return err instanceof Error &&
                                     /upstream_400/i.test(err.message) &&
                                     /thinking/i.test(err.message);
                             };
-                            // Same contract for vision (MIRRORED from vite.config.ts): a
-                            // TEXT-ONLY model 400s on image blocks — retry once with
-                            // the images stripped so the run degrades to text-only.
                             isImageRejection = function (err) {
                                 return err instanceof Error &&
                                     /upstream_400/i.test(err.message) &&
                                     /image/i.test(err.message);
                             };
-                            runTurn = function (withThinking) {
-                                return doChat(makeBody(withThinking, true)).catch(function (err) {
-                                    if (isThinkingRejection(err)) {
-                                        return doChat(makeBody(false, true));
-                                    }
-                                    if (isImageRejection(err)) {
-                                        return doChat(makeBody(withThinking, false));
-                                    }
-                                    throw err;
-                                });
-                            };
-                            return [4 /*yield*/, runTurn(true)];
+                            if (!((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true)) return [3 /*break*/, 23];
+                            _e.label = 14;
                         case 14:
+                            _e.trys.push([14, 16, , 22]);
+                            return [4 /*yield*/, provider.streamChat(cfg, __assign(__assign({}, makeBody(true, true)), { stream: true }), res, abort.signal)];
+                        case 15:
+                            _e.sent();
+                            return [3 /*break*/, 22];
+                        case 16:
+                            err_1 = _e.sent();
+                            if (!isThinkingRejection(err_1)) return [3 /*break*/, 18];
+                            return [4 /*yield*/, provider.streamChat(cfg, __assign(__assign({}, makeBody(false, true)), { stream: true }), res, abort.signal)];
+                        case 17:
+                            _e.sent();
+                            return [3 /*break*/, 21];
+                        case 18:
+                            if (!isImageRejection(err_1)) return [3 /*break*/, 20];
+                            return [4 /*yield*/, provider.streamChat(cfg, __assign(__assign({}, makeBody(true, false)), { stream: true }), res, abort.signal)];
+                        case 19:
+                            _e.sent();
+                            return [3 /*break*/, 21];
+                        case 20: throw err_1;
+                        case 21: return [3 /*break*/, 22];
+                        case 22: return [2 /*return*/];
+                        case 23:
+                            response = void 0;
+                            _e.label = 24;
+                        case 24:
+                            _e.trys.push([24, 26, , 32]);
+                            return [4 /*yield*/, provider.sendChat(cfg, makeBody(true, true), abort.signal)];
+                        case 25:
                             response = _e.sent();
-                            if ((parsed === null || parsed === void 0 ? void 0 : parsed.stream) === true) {
-                                // streamChat already wrote the SSE stream to res.
-                                return [2 /*return*/];
-                            }
+                            return [3 /*break*/, 32];
+                        case 26:
+                            err_2 = _e.sent();
+                            if (!isThinkingRejection(err_2)) return [3 /*break*/, 28];
+                            return [4 /*yield*/, provider.sendChat(cfg, makeBody(false, true), abort.signal)];
+                        case 27:
+                            response = _e.sent();
+                            return [3 /*break*/, 31];
+                        case 28:
+                            if (!isImageRejection(err_2)) return [3 /*break*/, 30];
+                            return [4 /*yield*/, provider.sendChat(cfg, makeBody(true, false), abort.signal)];
+                        case 29:
+                            response = _e.sent();
+                            return [3 /*break*/, 31];
+                        case 30: throw err_2;
+                        case 31: return [3 /*break*/, 32];
+                        case 32:
                             if (disconnected || abort.signal.aborted) {
                                 // Browser went away mid-call; nothing to send back.
                                 res.end();
@@ -771,9 +768,9 @@ function aiChatProxy(_env) {
                             res.statusCode = 200;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify(response));
-                            return [3 /*break*/, 18];
-                        case 17:
-                            err_1 = _e.sent();
+                            return [3 /*break*/, 34];
+                        case 33:
+                            err_3 = _e.sent();
                             if (disconnected || abort.signal.aborted) {
                                 res.end();
                                 return [2 /*return*/];
@@ -782,10 +779,10 @@ function aiChatProxy(_env) {
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_1 instanceof Error ? err_1.message : String(err_1),
+                                message: err_3 instanceof Error ? err_3.message : String(err_3),
                             }));
-                            return [3 /*break*/, 18];
-                        case 18: return [2 /*return*/];
+                            return [3 /*break*/, 34];
+                        case 34: return [2 /*return*/];
                     }
                 });
             }); });
@@ -808,7 +805,7 @@ function mailBridgeProxy(env) {
         configureServer: function (server) {
             var _this = this;
             server.middlewares.use("/api/mail-bridge", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var upstream, _a, _b, _c, _d, _e, err_2;
+                var upstream, _a, _b, _c, _d, _e, err_4;
                 var _f;
                 var _g, _h;
                 return __generator(this, function (_j) {
@@ -852,12 +849,12 @@ function mailBridgeProxy(env) {
                             _e.apply(_d, [_j.sent()]);
                             return [3 /*break*/, 8];
                         case 7:
-                            err_2 = _j.sent();
+                            err_4 = _j.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_2 instanceof Error ? err_2.message : String(err_2),
+                                message: err_4 instanceof Error ? err_4.message : String(err_4),
                             }));
                             return [3 /*break*/, 8];
                         case 8: return [2 /*return*/];
@@ -895,7 +892,7 @@ function verifyProxy(env) {
             // to do a headless HTTP check (and, when a credential is bound, a
             // login attempt) and return { urlReachable, loginSuccessful }.
             server.middlewares.use("/api/verify/test", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var chunks, chunk, e_2_1, raw, upstream, text, err_3;
+                var chunks, chunk, e_2_1, raw, upstream, text, err_5;
                 var _a, req_2, req_2_1;
                 var _b, e_2, _c, _d;
                 var _e;
@@ -966,12 +963,12 @@ function verifyProxy(env) {
                             res.end(text);
                             return [3 /*break*/, 17];
                         case 16:
-                            err_3 = _f.sent();
+                            err_5 = _f.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_3 instanceof Error ? err_3.message : String(err_3),
+                                message: err_5 instanceof Error ? err_5.message : String(err_5),
                             }));
                             return [3 /*break*/, 17];
                         case 17: return [2 /*return*/];
@@ -990,7 +987,7 @@ function verifyProxy(env) {
             // trailing-slash handler below can take over. Without this the
             // GET SSE stream would hit the bare handler's 405 fallback.
             server.middlewares.use("/api/verify/runs", function (req, res, next) { return __awaiter(_this, void 0, void 0, function () {
-                var pathOnly, qs, runId, chunks, chunk, e_3_1, raw, upstream, text, err_4, upstream, text, err_5;
+                var pathOnly, qs, runId, chunks, chunk, e_3_1, raw, upstream, text, err_6, upstream, text, err_7;
                 var _a, req_3, req_3_1;
                 var _b, e_3, _c, _d;
                 var _e, _f, _g, _h;
@@ -1074,12 +1071,12 @@ function verifyProxy(env) {
                             res.end(text);
                             return [3 /*break*/, 17];
                         case 16:
-                            err_4 = _j.sent();
+                            err_6 = _j.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_4 instanceof Error ? err_4.message : String(err_4),
+                                message: err_6 instanceof Error ? err_6.message : String(err_6),
                             }));
                             return [3 /*break*/, 17];
                         case 17: return [2 /*return*/];
@@ -1103,12 +1100,12 @@ function verifyProxy(env) {
                             res.end(text);
                             return [3 /*break*/, 23];
                         case 22:
-                            err_5 = _j.sent();
+                            err_7 = _j.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_5 instanceof Error ? err_5.message : String(err_5),
+                                message: err_7 instanceof Error ? err_7.message : String(err_7),
                             }));
                             return [3 /*break*/, 23];
                         case 23: return [2 /*return*/];
@@ -1129,7 +1126,7 @@ function verifyProxy(env) {
             // browser window is the only preview surface, so there is no
             // `/interact` forwarding endpoint any more.
             server.middlewares.use("/api/verify/runs/", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var pathAfterPrefix, qs, runId, writeEvent_1, timer_1, upstream, reader_1, pump, err_6;
+                var pathAfterPrefix, qs, runId, writeEvent_1, timer_1, upstream, reader_1, pump, err_8;
                 var _this = this;
                 var _a, _b, _c, _d, _e;
                 return __generator(this, function (_f) {
@@ -1225,12 +1222,12 @@ function verifyProxy(env) {
                             }
                             return [3 /*break*/, 4];
                         case 3:
-                            err_6 = _f.sent();
+                            err_8 = _f.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_6 instanceof Error ? err_6.message : String(err_6),
+                                message: err_8 instanceof Error ? err_8.message : String(err_8),
                             }));
                             return [3 /*break*/, 4];
                         case 4: return [2 /*return*/];
@@ -1257,7 +1254,7 @@ function verifyProxy(env) {
             //  <img> tag without being re-encoded as JSON.
             // ──────────────────────────────────────────────────────────────────
             server.middlewares.use("/api/evidence", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var upstreamPath, upstream, _a, _b, _c, ct, cc, buf, _d, _e, err_7;
+                var upstreamPath, upstream, _a, _b, _c, ct, cc, buf, _d, _e, err_9;
                 var _f;
                 var _g;
                 return __generator(this, function (_h) {
@@ -1311,12 +1308,12 @@ function verifyProxy(env) {
                             res.end(buf);
                             return [3 /*break*/, 8];
                         case 7:
-                            err_7 = _h.sent();
+                            err_9 = _h.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_7 instanceof Error ? err_7.message : String(err_7),
+                                message: err_9 instanceof Error ? err_9.message : String(err_9),
                             }));
                             return [3 /*break*/, 8];
                         case 8: return [2 /*return*/];
@@ -1332,7 +1329,7 @@ function verifyProxy(env) {
             //  the chatbot's browser tools always match the official server.
             // ──────────────────────────────────────────────────────────────────
             server.middlewares.use("/api/playwright", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var upstreamPath, upstream, _a, _b, _c, _d, _e, err_8;
+                var upstreamPath, upstream, _a, _b, _c, _d, _e, err_10;
                 var _f;
                 var _g, _h;
                 return __generator(this, function (_j) {
@@ -1366,12 +1363,12 @@ function verifyProxy(env) {
                             _e.apply(_d, [_j.sent()]);
                             return [3 /*break*/, 7];
                         case 6:
-                            err_8 = _j.sent();
+                            err_10 = _j.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_8 instanceof Error ? err_8.message : String(err_8),
+                                message: err_10 instanceof Error ? err_10.message : String(err_10),
                             }));
                             return [3 /*break*/, 7];
                         case 7: return [2 /*return*/];
@@ -1379,7 +1376,7 @@ function verifyProxy(env) {
                 });
             }); });
             server.middlewares.use("/api/secrets", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var isDelete, targetPath, upstream, _a, _b, _c, raw, parsed, stripPassword, _i, _d, s, text, err_9;
+                var isDelete, targetPath, upstream, _a, _b, _c, raw, parsed, stripPassword, _i, _d, s, text, err_11;
                 var _e;
                 var _f, _g, _h;
                 return __generator(this, function (_j) {
@@ -1459,12 +1456,12 @@ function verifyProxy(env) {
                             res.end(text);
                             return [3 /*break*/, 10];
                         case 9:
-                            err_9 = _j.sent();
+                            err_11 = _j.sent();
                             res.statusCode = 502;
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_9 instanceof Error ? err_9.message : String(err_9),
+                                message: err_11 instanceof Error ? err_11.message : String(err_11),
                             }));
                             return [3 /*break*/, 10];
                         case 10: return [2 /*return*/];
@@ -1865,7 +1862,7 @@ function aiAvatarProxy(env) {
             // fits before we cancel and (where applicable) bill-stop.
             var AVATAR_TIMEOUT_MS = 65000;
             server.middlewares.use("/api/ai/avatar", function (req, res) { return __awaiter(_this, void 0, void 0, function () {
-                var declared, imageBase64, style, chunks, received, chunk, e_4_1, raw, parsed, _a, provider, headerValue, userToken, userModelVersion, abort, timer, disconnected, result, err_10;
+                var declared, imageBase64, style, chunks, received, chunk, e_4_1, raw, parsed, _a, provider, headerValue, userToken, userModelVersion, abort, timer, disconnected, result, err_12;
                 var _b, req_4, req_4_1;
                 var _c, e_4, _d, _e;
                 var _f;
@@ -2019,7 +2016,7 @@ function aiAvatarProxy(env) {
                             res.end(JSON.stringify(result));
                             return [3 /*break*/, 19];
                         case 18:
-                            err_10 = _g.sent();
+                            err_12 = _g.sent();
                             clearTimeout(timer);
                             if (disconnected || abort.signal.aborted) {
                                 res.end();
@@ -2029,7 +2026,7 @@ function aiAvatarProxy(env) {
                             res.setHeader("content-type", "application/json");
                             res.end(JSON.stringify({
                                 error: "upstream_failure",
-                                message: err_10 instanceof Error ? err_10.message : String(err_10),
+                                message: err_12 instanceof Error ? err_12.message : String(err_12),
                             }));
                             return [3 /*break*/, 19];
                         case 19: return [2 /*return*/];

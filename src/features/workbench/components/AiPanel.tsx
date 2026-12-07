@@ -41,6 +41,7 @@ import {
   Download,
   FilePlus2,
   FileText,
+  Hammer,
   History,
   ImageOff,
   ImageIcon,
@@ -95,7 +96,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { readBindings } from "@/lib/issueTrackerBindings";
 import { localFolder } from "../../../lib/workspace/localFolder";
 import { getSelectionText } from "../lib/editorActions";
-import { runWorkbenchAiTurn, type WorkbenchAiContext, type WorkbenchAiTurnResult } from "../lib/workbenchAi";
+import { runWorkbenchAiTurn, speakAiLine, type WorkbenchAiContext, type WorkbenchAiTurnResult } from "../lib/workbenchAi";
 import { addMemory, loadMemory, memoryPromptBlock, removeMemory, type AiMemoryEntry } from "../lib/aiMemory";
 import { addSkill, loadSkills, removeSkill, type AiSkill } from "../lib/aiSkills";
 import { loadPlanState, savePlanState, type AiPendingChoice } from "../lib/aiPlanStore";
@@ -361,7 +362,7 @@ function ChatImage({
 
 /** One selectable row of an AI question card (the BACKEND GATE). */
 type AiChoice = { id: string; label: string; hint?: string };
-type AiChoiceSpec = { multi?: boolean; options: AiChoice[]; answeredId?: string };
+type AiChoiceSpec = { multi?: boolean; options: AiChoice[]; answeredId?: string; recommendedId?: string };
 
 /** Lenient parse of a ```wb-choices fenced block. Anything malformed →
  *  null — the renderer then falls back to a plain code box, never a crash. */
@@ -393,6 +394,30 @@ function parseChoiceSpec(raw: string): AiChoiceSpec | null {
   } catch {
     return null;
   }
+}
+
+/** Text for an assistant entry that keeps a choice card in the
+ *  conversation: the question as a line, then a ```wb-choices fenced
+ *  block. WITH answeredId the card renders resolved (picked row checked,
+ *  rows disabled); WITHOUT one it renders live — re-answerable right in
+ *  the history — so a DISMISSED card can be answered later in place.
+ *  recommendedId drives the badge; pickerKind tags build-picker cards so
+ *  a late answer routes back into the build flow. Entries persist via
+ *  sessions, so reloads keep all of this readable. */
+function resolvedChoiceEntryText(
+  question: string,
+  options: { id: string; label: string; hint?: string }[],
+  answeredId?: string,
+  recommendedId?: string,
+  pickerKind?: string,
+): string {
+  const spec = JSON.stringify({
+    options,
+    ...(answeredId ? { answeredId } : {}),
+    ...(recommendedId ? { recommendedId } : {}),
+    ...(pickerKind ? { pickerKind } : {}),
+  });
+  return `${question}\n\n\`\`\`wb-choices\n${spec}\n\`\`\``;
 }
 
 /** Interactive answer card rendered from a ```wb-choices fenced block —
@@ -474,7 +499,12 @@ function ChoiceCard({
               {checked ? <Check size={11} /> : null}
             </span>
             <span className="wb-ai-choice-text">
-              <span className="wb-ai-choice-label">{option.label}</span>
+              <span className="wb-ai-choice-label-row">
+                <span className="wb-ai-choice-label">{option.label}</span>
+                {spec.recommendedId === option.id ? (
+                  <span className="wb-ai-choice-badge">Recommended</span>
+                ) : null}
+              </span>
               {option.hint ? <span className="wb-ai-choice-hint">{option.hint}</span> : null}
             </span>
           </button>
@@ -741,6 +771,230 @@ function renderInline(text: string): ReactNode[] {
   return out;
 }
 
+/** Fresh-chat BUILD PICKER — the "I want to build something" quick-start
+ *  data. TWO levels: the user first picks a build TYPE, then sees that
+ *  type's full CATEGORY card (the taxonomy below). The final pick rides
+ *  into the chat prompt, so the AI's own APP IDEA CARD / BACKEND GATE
+ *  sequence takes over from there. `phrase` builds the natural prompt
+ *  ("I want to build an app in the … category"). */
+type BuildCategory = { id: string; label: string; hint: string };
+type BuildType = { id: string; label: string; hint: string; phrase: string; categories: BuildCategory[] };
+
+const BUILD_TYPES: BuildType[] = [
+  {
+    id: "app",
+    label: "App",
+    hint: "ফিচার-সমৃদ্ধ application — todo, tracker, dashboard, chat",
+    phrase: "an app",
+    categories: [
+      { id: "productivity", label: "Productivity", hint: "Task Manager, To-do, Notes" },
+      { id: "education-learning", label: "Education & Learning", hint: "Learning, Quiz, Flashcards" },
+      { id: "health-fitness", label: "Health & Fitness", hint: "Workout, Health Tracker" },
+      { id: "finance-banking", label: "Finance & Banking", hint: "Expense Tracker, Budget" },
+      { id: "business-enterprise", label: "Business & Enterprise", hint: "CRM, ERP, HRM" },
+      { id: "social-community", label: "Social & Community", hint: "Social Network, Community" },
+      { id: "communication", label: "Communication", hint: "Chat, Messaging, Video Call" },
+      { id: "ecommerce-shopping", label: "E-commerce & Shopping", hint: "Online Store, Marketplace" },
+      { id: "lifestyle", label: "Lifestyle", hint: "Daily Planner, Habit Tracker" },
+      { id: "travel-navigation", label: "Travel & Navigation", hint: "Travel Planner, Booking" },
+      { id: "food-restaurant", label: "Food & Restaurant", hint: "Food Delivery, Recipe" },
+      { id: "entertainment", label: "Entertainment", hint: "Music, Video Streaming" },
+      { id: "ai-automation", label: "AI & Automation", hint: "AI Assistant, AI Tools" },
+      { id: "utility-tools", label: "Utility & Tools", hint: "Calculator, Converter" },
+      { id: "real-estate", label: "Real Estate", hint: "Property Management" },
+      { id: "news-media", label: "News & Media", hint: "News Reader, Magazine" },
+      { id: "security-privacy", label: "Security & Privacy", hint: "Password Manager" },
+      { id: "developer-tools", label: "Developer Tools", hint: "Code Editor, API Tools" },
+    ],
+  },
+  {
+    id: "website",
+    label: "Website",
+    hint: "landing page, portfolio, বা marketing site",
+    phrase: "a website",
+    categories: [
+      { id: "business", label: "Business", hint: "Corporate websites" },
+      { id: "portfolio", label: "Portfolio", hint: "Personal and professional portfolios" },
+      { id: "ecommerce", label: "E-commerce", hint: "Online shopping websites" },
+      { id: "blog", label: "Blog", hint: "Personal and professional blogs" },
+      { id: "news-magazine", label: "News & Magazine", hint: "News portals" },
+      { id: "education", label: "Education", hint: "Schools, Universities, Courses" },
+      { id: "saas", label: "SaaS", hint: "Software-as-a-Service platforms" },
+      { id: "landing-page", label: "Landing Page", hint: "Product and marketing pages" },
+      { id: "agency", label: "Agency", hint: "Digital and creative agencies" },
+      { id: "community", label: "Community", hint: "Forums and online communities" },
+      { id: "documentation", label: "Documentation", hint: "Technical documentation" },
+      { id: "non-profit", label: "Non-profit", hint: "NGO and charity websites" },
+      { id: "entertainment", label: "Entertainment", hint: "Media and entertainment" },
+      { id: "healthcare", label: "Healthcare", hint: "Hospital and clinic websites" },
+      { id: "real-estate", label: "Real Estate", hint: "Property listing websites" },
+      { id: "restaurant", label: "Restaurant", hint: "Restaurant and food websites" },
+      { id: "travel", label: "Travel", hint: "Tourism and travel websites" },
+      { id: "government", label: "Government", hint: "Government service portals" },
+      { id: "directory", label: "Directory", hint: "Business and service directories" },
+      { id: "event", label: "Event", hint: "Event and conference websites" },
+    ],
+  },
+  {
+    id: "game",
+    label: "Game",
+    hint: "ব্রাউজারে চলা খেলা — puzzle, arcade, quiz",
+    phrase: "a game",
+    categories: [
+      { id: "action", label: "Action", hint: "Fast-paced action games" },
+      { id: "adventure", label: "Adventure", hint: "Exploration and storytelling" },
+      { id: "arcade", label: "Arcade", hint: "Classic arcade-style games" },
+      { id: "puzzle", label: "Puzzle", hint: "Brain-teasing games" },
+      { id: "strategy", label: "Strategy", hint: "Tactical and strategic games" },
+      { id: "simulation", label: "Simulation", hint: "Real-world simulation" },
+      { id: "racing", label: "Racing", hint: "Car, bike and racing games" },
+      { id: "sports", label: "Sports", hint: "Football, Cricket, Basketball" },
+      { id: "rpg", label: "Role-Playing (RPG)", hint: "Character-based progression" },
+      { id: "educational", label: "Educational", hint: "Learning-based games" },
+      { id: "casual", label: "Casual", hint: "Simple and relaxing games" },
+      { id: "multiplayer", label: "Multiplayer", hint: "Online multiplayer games" },
+      { id: "board-card", label: "Board & Card", hint: "Chess, Poker, Ludo" },
+      { id: "platformer", label: "Platformer", hint: "Jumping and obstacle games" },
+      { id: "survival", label: "Survival", hint: "Survival-based challenges" },
+      { id: "horror", label: "Horror", hint: "Horror and suspense games" },
+    ],
+  },
+  {
+    id: "deck",
+    label: "Deck / Slides",
+    hint: "প্রেজেন্টেশন স্লাইড বা flashcard deck",
+    phrase: "a deck (presentation slides)",
+    categories: [
+      { id: "business-proposal", label: "Business Proposal", hint: "Business proposals" },
+      { id: "pitch-deck", label: "Pitch Deck", hint: "Startup and investor pitches" },
+      { id: "sales-deck", label: "Sales Deck", hint: "Sales presentations" },
+      { id: "marketing", label: "Marketing", hint: "Marketing strategies" },
+      { id: "education", label: "Education", hint: "Educational presentations" },
+      { id: "training", label: "Training", hint: "Employee and professional training" },
+      { id: "company-profile", label: "Company Profile", hint: "Company introduction" },
+      { id: "project-report", label: "Project Report", hint: "Project progress and reports" },
+      { id: "financial-report", label: "Financial Report", hint: "Financial presentations" },
+      { id: "strategy", label: "Strategy", hint: "Business strategies" },
+      { id: "product-showcase", label: "Product Showcase", hint: "Product presentations" },
+      { id: "portfolio", label: "Portfolio", hint: "Work and achievement showcase" },
+      { id: "research", label: "Research", hint: "Research findings" },
+      { id: "case-study", label: "Case Study", hint: "Real-world case studies" },
+      { id: "conference", label: "Conference", hint: "Conference presentations" },
+      { id: "personal", label: "Personal", hint: "Personal presentations" },
+    ],
+  },
+  {
+    id: "slider",
+    label: "Slider",
+    hint: "image carousel / slider component",
+    phrase: "a slider (carousel)",
+    categories: [
+      { id: "hero-slider", label: "Hero Slider", hint: "Homepage hero banners" },
+      { id: "product-slider", label: "Product Slider", hint: "Product showcases" },
+      { id: "product-gallery", label: "Product Gallery", hint: "Product image galleries" },
+      { id: "testimonial-slider", label: "Testimonial Slider", hint: "Customer reviews" },
+      { id: "team-slider", label: "Team Slider", hint: "Team member showcases" },
+      { id: "portfolio-slider", label: "Portfolio Slider", hint: "Creative work showcases" },
+      { id: "brand-slider", label: "Brand Slider", hint: "Brand and partner logos" },
+      { id: "blog-slider", label: "Blog Slider", hint: "Featured blog posts" },
+      { id: "news-slider", label: "News Slider", hint: "Latest news" },
+      { id: "image-slider", label: "Image Slider", hint: "Image galleries" },
+      { id: "video-slider", label: "Video Slider", hint: "Video showcases" },
+      { id: "promotional-slider", label: "Promotional Slider", hint: "Offers and promotions" },
+      { id: "feature-slider", label: "Feature Slider", hint: "Product features" },
+      { id: "client-slider", label: "Client Slider", hint: "Client showcases" },
+      { id: "event-slider", label: "Event Slider", hint: "Upcoming events" },
+      { id: "review-slider", label: "Review Slider", hint: "Ratings and reviews" },
+    ],
+  },
+];
+
+/** Speak-first greetings for the build picker — DYNAMIC on two axes:
+ *  the language follows the USER's own words (the most recent user text
+ *  across this project's prior sessions decides: Bengali script or
+ *  Banglish keywords → Bengali, plain English → English, no history →
+ *  Bengali, this panel's home audience), and the wording rotates per
+ *  click so repeat visits never hear the same line twice. */
+const BANGLISH_HINTS =
+  /\b(koro|kore|korbo|korlam|korchen|korchhi|amar|ami|tumi|apni|apnar|banate|banabo|banao|chai|chahi|dekho|dekhi|dekhen|lagbe|hobe|hocche|kichu|kotha|bolo|bolbo|bolchen|dao|din|ekta|jeta|shei|oi|kibhabe|kothay|kaj|bhalo|valo|shuru|shohoj|parbo|pari|dorkar|proyojon|bujhe|bujhci)\b/;
+const BUILD_GREETINGS: Record<"bn" | "en", string[]> = {
+  bn: [
+    "স্বাগতম! 🙌 চমৎকার সিদ্ধান্ত — চলুন একসাথে কিছু সুন্দর বানাই।\n\nপ্রথমে শুধু এটুকু ঠিক করে নিন আপনি কী বানাতে চান — নিচের কার্ডে কয়েকটা বিভাগ দিয়ে দিয়েছি, পছন্দ হলে ক্লিক করে নিন। আর মনে নিজের কোনো আইডিয়া গজালে সেটাও লিখে দিতে পারেন; আমি ঠিক সেই ভাবনা থেকেই কাজ শুরু করে দেব। 😊",
+    "বাহ, দারুণ উদ্যোগ! 🎉 চলুন ভেবে বসি আমরা কী বানাবো। নিচের কার্ডে বিভাগগুলো সাজিয়ে রেখেছি — পছন্দেরটায় ক্লিক করে নিন, অথবা মনের আইডিয়াটা নিজের ভাষায় লিখে দিন; সেখান থেকেই কাজ শুরু হবে। ✨",
+    "অসাধারণ! 😊 শুরুর আগে শুধু একটা পথ ঠিক করে নিই — আপনি কী বানাতে চান? নিচের কার্ডে অপশনগুলো পাবেন; মনের মতো কিছু থাকলে টাইপ করে বলুন, আমি ঠিক সেই দিকেই এগোবো। 🚀",
+    "চলুন কিছু বানাই! 🛠️ প্রথম ধাপটা ছোট — শুধু বলুন কী বানাবেন। নিচে বিভাগের কার্ড খুলে দিয়েছি, আর নিজের বানানো আইডিয়া থাকলে সেটাও আমার কাছে সমান ভালো; যেভাবে খুশি শুরু করুন। 🙌",
+  ],
+  en: [
+    "Welcome! 🙌 Great decision — let's build something lovely together.\n\nFirst, just pick WHAT to build: the card below has a few categories — click the one that fits. If an idea of your own is already brewing, type it instead and I'll start exactly there. 😊",
+    "Ooh, exciting! 🎉 Let's figure out what we're making. The card below lists a few categories — click whichever fits, or simply describe your idea in your own words and I'll run with it. ✨",
+    "Love it! 😊 One quick thing before we dive in — what should we build? Pick a category from the card below, or tell me your idea in your own words and we'll go from there. 🚀",
+    "Let's make something! 🛠️ The first step is small — just tell me what to build. The category card is open below, and a custom idea of your own works just as well; start whichever way feels right. 🙌",
+  ],
+};
+/** The greeting/dismiss language follows the user's own words: the most
+ *  recent user text across this project's prior sessions decides —
+ *  Bengali script or Banglish keywords → Bengali, plain English →
+ *  English, no history → Bengali (this panel's home audience). */
+function detectLanguage(sessions: AiSession[]): "bn" | "en" {
+  outer: for (const session of sessions) {
+    for (let index = session.entries.length - 1; index >= 0; index -= 1) {
+      const entry = session.entries[index];
+      if (entry.role !== "user") continue;
+      return /[ঀ-৿]/.test(entry.text) || BANGLISH_HINTS.test(entry.text.toLowerCase())
+        ? "bn"
+        : "en";
+    }
+  }
+  return "bn";
+}
+function pickLine(pool: string[]): string {
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+/** FALLBACK lines for the panel's speak-first moments — used ONLY when
+ *  the model itself is unreachable (gateway down, timeout, empty reply).
+ *  The primary voice is speakFromModel: the model writes the moment's
+ *  line live. These pools keep the flow moving when it can't. */
+function fallbackLine(
+  kind: "greeting" | "typePick" | "dismiss",
+  sessions: AiSession[],
+  label?: string,
+): string {
+  const language = detectLanguage(sessions);
+  const pool =
+    kind === "greeting"
+      ? BUILD_GREETINGS[language]
+      : kind === "typePick"
+        ? TYPE_PICK_LINES[language]
+        : DISMISS_LINES[language];
+  const line = pickLine(pool);
+  return label ? line.split("{label}").join(label) : line;
+}
+/** Type-pick transition lines — FALLBACK pool (primary voice is
+ *  speakFromModel). {label} becomes the chosen type's name. */
+const TYPE_PICK_LINES: Record<"bn" | "en", string[]> = {
+  bn: [
+    "চমৎকার — {label} হলো! 👌 এবার ঠিক করুন কোন বিভাগে কাজ করবেন — অপশনগুলো নিচের কার্ডে।",
+    "{label} পিক হলো ✅ দারুণ! এবার শুধু বিভাগটা বেছে নিন — নিচের কার্ডে সব সাজানো আছে।",
+  ],
+  en: [
+    "Great choice — {label}! 👌 Now pick which category of {label} we're building — the options are on the card below.",
+    "{label} it is ✅ Now just choose the category — everything's laid out on the card below.",
+  ],
+};
+/** Dismiss notes — FALLBACK pool (primary voice is speakFromModel). */
+const DISMISS_LINES: Record<"bn" | "en", string[]> = {
+  bn: [
+    "কার্ডটা উপরে কথার ভেতরেই রেখে দিলাম — পরে মন বদলালে সরাসরি ওখানেই উত্তর দিন, অথবা লিখে দিলেও চলবে।",
+    "ঠিক আছে, তাড়াহুড়া নেই 😊 প্রশ্ন আর কার্ড দুটোই ওপরে কথার ভেতরে জমা আছে — খুশি হলে ওখানেই ক্লিক করে উত্তর দিন, বা লিখে জানান।",
+    "কোনো সমস্যা নেই! কার্ডটা কথোপকথনেই রেখে দিয়েছি — সিদ্ধান্তটা মাথায় আসতেই ওই কার্ডে উত্তর দিলে কাজ আবার চলতে বসবে। ✨",
+  ],
+  en: [
+    "No rush 😊 I've kept the card right up there in the conversation — answer it in place whenever you're ready, or just type your pick.",
+    "All good! The question and card stay in the thread above — click your answer there later, or type it and we'll move on. ✨",
+    "Sure — take your time. The card lives in the conversation now; answering it in place (or typing) restarts the flow instantly. 🙌",
+  ],
+};
+
 export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, onProposeEdit, onApplyEdit, onExec, onOpenFile, onEvidenceSaved, onWorkspaceMutated, onClose, proposals, onAcceptAll, onRejectAll, onReview, reviewing }: {
   /** Project id — sessions persist keyed by it. */
   projectId: string;
@@ -823,6 +1077,18 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  mechanical form). The model's turn ended awaiting this pick; it
    *  persists per project so a reload doesn't lose the question. */
   const [pendingChoice, setPendingChoice] = useState<AiPendingChoice | null>(null);
+  /** Fresh-chat BUILD PICKER — the "I want to build something" quick
+   *  start. Pure panel state: open card, pick a build type, the pick
+   *  flows through the normal send() flow as a user message. */
+  const [buildPickerOpen, setBuildPickerOpen] = useState(false);
+  /** The build TYPE whose CATEGORY card is showing (null = the type
+   *  card is showing). Two-level picker: type → category → chat. */
+  const [buildKind, setBuildKind] = useState<string | null>(null);
+  /** SPEECH PLAYING — a model-voiced panel line is mid-stream. While it
+   *  plays, the picker card area stays EMPTY: the next card may only
+   *  appear after the last word of the speech lands (user rule: the
+   *  speech finishes first, then the card). */
+  const [speechPlaying, setSpeechPlaying] = useState(false);
   /** APPROVAL MODE — "manual" = edits land as Accept/Reject diff cards;
    *  "auto" = edits write to disk directly, no gate. Persisted per
    *  project so the choice survives reloads. DEFAULT "auto": the gate
@@ -877,6 +1143,14 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   }, [projectId, approvalMode]);
   const listRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  /** ALWAYS-FRESH proposal list for send()'s closing summary — send runs
+   *  for minutes, and a plain `proposals` reference inside it is the
+   *  render snapshot from the moment send() was CALLED, so proposals
+   *  created MID-RUN were invisible to the "awaiting review" activity
+   *  line (it either never fired or showed a stale count). The ref is
+   *  reassigned on every render, so the async body reads the live list. */
+  const proposalsRef = useRef(proposals);
+  proposalsRef.current = proposals;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   /** Text files attached via the paperclip — their content joins the
    *  next message as fenced blocks (capped; binary files are refused). */
@@ -1355,6 +1629,79 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
   function push(entry: ChatEntry): void {
     setEntries((prev) => [...prev, entry]);
   }
+
+/** Panel-side MODEL speech — NO canned strings: the model writes this
+ *  moment's line live (context + language per the user's words), it
+ *  streams into a bubble exactly like a real AI turn, and the flow
+ *  resumes once the line is fully "said". If the gateway is unreachable
+ *  the rotating fallback pools speak instead — decoration must never
+ *  stall the flow it decorates. */
+function speakFromModel(
+  instruction: string,
+  onDone: (() => void) | undefined,
+  fallbackKind: "greeting" | "typePick" | "dismiss",
+  fallbackLabel?: string,
+): void {
+  const lineTs = Date.now();
+  setSpeechPlaying(true);
+  push({ role: "assistant", text: "", streaming: true, ts: lineTs });
+  const append = (delta: string): void => {
+    setEntries((prev) => {
+      for (let i = prev.length - 1; i >= 0; i -= 1) {
+        const entry = prev[i];
+        if (entry.role === "assistant" && entry.streaming && entry.ts === lineTs) {
+          const copy = [...prev];
+          copy[i] = { role: "assistant", text: entry.text + delta, streaming: true, ts: lineTs };
+          return copy;
+        }
+      }
+      return prev;
+    });
+  };
+  const seal = (text: string): void => {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.role === "assistant" && entry.streaming && entry.ts === lineTs
+          ? { role: "assistant", text, ts: lineTs }
+          : entry,
+      ),
+    );
+    // Speech done — the card zone may live again. onDone (which opens
+    // the next card) runs after this flip lands.
+    setSpeechPlaying(false);
+  };
+  speakAiLine({
+    instruction,
+    language: detectLanguage(sessions),
+    history: entries
+      .filter(
+        (entry): entry is Extract<ChatEntry, { role: "user" | "assistant" }> =>
+          entry.role === "user" || entry.role === "assistant",
+      )
+      .slice(-6)
+      .map((entry) => ({ role: entry.role, content: entry.text })),
+    gateway: gatewayConfig
+      ? {
+          provider: gatewayConfig.provider,
+          url: gatewayConfig.gatewayUrl,
+          model: gatewayConfig.model,
+          token: gatewayConfig.token,
+        }
+      : undefined,
+    onDelta: append,
+    signal: AbortSignal.timeout(30_000),
+  })
+    .then((full) => {
+      seal(full);
+      onDone?.();
+    })
+    .catch(() => {
+      // Gateway unreachable / timeout / empty — speak from the rotating
+      // pools so the flow (card opening, dismiss continue) never stalls.
+      seal(fallbackLine(fallbackKind, sessions, fallbackLabel));
+      onDone?.();
+    });
+}
 
   /** Start a fresh conversation (the old one stays in Sessions). */
   function newChat(): void {
@@ -2358,12 +2705,13 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         turnResult = result;
         // A pending ask_user_choice ENDED the run at the gate — the intro
         // narration already streamed into its (sealed) bubble when the
-        // model narrated, so finalize ONLY a narration-less ask; then
-        // surface the checkbox card and stop. No continuation: nothing
-        // runs past a pending user choice.
+        // model narrated, so NOTHING is finalized here: the question
+        // lives in the card head while it waits. When the user answers,
+        // answerPendingChoice lands the question + a RESOLVED card in the
+        // conversation — the ask stays readable instead of vanishing with
+        // the state. No continuation: nothing runs past a pending choice.
         if (result.pendingChoice) {
           sealStreaming();
-          if (result.text) finalize(result.text, Date.now() - turnStart);
           setHistory((prev) => [...prev, ...result.history].slice(-60));
           setPendingChoice(result.pendingChoice);
           break;
@@ -2398,8 +2746,11 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         setPendingPlan(turnResult?.text || "(no plan)");
         push({ role: "activity", text: "Plan ready — approve below to execute." });
       }
-      if (proposals.length > 0) {
-        push({ role: "activity", text: `${proposals.length} proposal(s) awaiting review — Accept/Reject below.` });
+      // Read through the ref — the closure's `proposals` is the snapshot
+      // from the render where send() started; proposals created DURING
+      // the run live only in the fresh list.
+      if (proposalsRef.current.length > 0) {
+        push({ role: "activity", text: `${proposalsRef.current.length} proposal(s) awaiting review — Accept/Reject below.` });
       }
     } catch (error) {
       // A half-streamed bubble never survives an error — seal it, then
@@ -2442,6 +2793,16 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  text itself), and push the composed answer through the NORMAL send()
    *  flow so the model receives it as an ordinary user reply. */
   function answerChoiceCard(answerText: string, rawBlock: string, answeredId: string): void {
+    // Historical BUILD-PICKER cards carry pickerKind in their raw block
+    // and route back into the build flow instead of the plain chat send:
+    // "types" → the composed build intent for that type, a type id → the
+    // composed category intent. Everything else keeps the legacy path.
+    let pickerKind = "";
+    try {
+      pickerKind = String((JSON.parse(rawBlock) as { pickerKind?: unknown }).pickerKind ?? "");
+    } catch {
+      /* malformed block → plain path */
+    }
     setEntries((prev) =>
       prev.map((entry) => {
         if (entry.role !== "assistant" || !entry.text.includes(rawBlock)) return entry;
@@ -2450,14 +2811,47 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         return { ...entry, text: entry.text.replace(rawBlock, JSON.stringify({ ...spec, answeredId })) };
       }),
     );
+    if (pickerKind === "types") {
+      if (answeredId === "__custom__") {
+        void send(`I want to build: ${answerText}`);
+        return;
+      }
+      const kind = BUILD_TYPES.find((type) => type.id === answeredId);
+      void send(kind ? `I want to build ${kind.phrase}` : `I want to build: ${answerText}`);
+      return;
+    }
+    if (pickerKind) {
+      const kind = BUILD_TYPES.find((type) => type.id === pickerKind);
+      if (answeredId === "__custom__" || !kind) {
+        void send(`I want to build ${kind?.phrase ?? "something"}: ${answerText}`);
+        return;
+      }
+      const category = kind.categories.find((entry) => entry.id === answeredId);
+      void send(
+        `I want to build ${kind.phrase} in the "${category?.label ?? answerText}" category${
+          category ? ` — e.g. ${category.hint}` : ""
+        }`,
+      );
+      return;
+    }
     void send(answerText);
   }
 
   /** Answer the STATE-driven pending choice card (the ask_user_choice
-   *  gate): clear the pending state — the persistence effect saves null —
-   *  and run the composed answer through the normal send() flow. */
-  function answerPendingChoice(answerText: string): void {
+   *  gate): the question + a RESOLVED card (picked row checked, rows
+   *  disabled) land in the conversation FIRST — the state card vanishes,
+   *  but the exchange stays readable, even after reloads — then the
+   *  composed answer runs through the normal send() flow. */
+  function answerPendingChoice(answerText: string, answeredId: string): void {
+    const choice = pendingChoice;
     setPendingChoice(null);
+    if (choice) {
+      push({
+        role: "assistant",
+        text: resolvedChoiceEntryText(choice.question, choice.options, answeredId, choice.recommended),
+        ts: Date.now(),
+      });
+    }
     void send(answerText);
   }
 
@@ -2465,6 +2859,12 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
    *  centered hero instead of a first card. */
   const isFreshChat = !busy && entries.length === 0;
   const gatewayReady = Boolean(gatewayConfig?.token);
+  /** CARD GATE — while a shown card awaits its answer (the AI gate card
+   *  or the build picker), the chat input's send paths are disabled: the
+   *  card IS the answer channel until it is answered or dismissed. The
+   *  card's own "উত্তর পাঠান" button is unaffected, and card answers call
+   *  send() directly, so this gate never blocks the flow it serves. */
+  const cardGateActive = !busy && (pendingChoice !== null || buildPickerOpen);
 
   return (
     <div className="wb-view wb-ai-panel">
@@ -2955,6 +3355,26 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
                 ? "I can read, edit, run and use git across your open folder — just ask in plain language."
                 : "Chat and live URL checks work right away — open a folder to unlock file, terminal and git tools."}
             </p>
+            <button
+              className="wb-ai-newchat wb-ai-build-start"
+              onClick={() => {
+                // The card alone lands abruptly — SPEAK FIRST: the MODEL
+                // writes this moment's greeting live (context + language),
+                // it streams in, and the picker opens only once the line
+                // is fully "said". Unreachable gateway → rotating fallback
+                // pools keep the flow alive.
+                speakFromModel(
+                  'The user just clicked "I want to build something" in a fresh chat. Greet them warmly in 1-2 sentences and invite them to pick what they want to build from the picker card opening below.',
+                  () => window.setTimeout(() => setBuildPickerOpen(true), 400),
+                  "greeting",
+                );
+              }}
+              title="কী বানাবেন — বেছে নিন"
+              type="button"
+            >
+              <Hammer size={13} aria-hidden="true" />
+              I want to build something
+            </button>
           </div>
         ) : (
           entries.map((entry, index) =>
@@ -3047,6 +3467,181 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
         </div>
       ) : null}
 
+      {/* Fresh-chat BUILD PICKER — the "I want to build something" quick
+          start, in TWO levels: the type card (app / website / game /
+          deck / slider), then the picked type's full CATEGORY card. The
+          final pick flows through the NORMAL send() flow as a user
+          message ("I want to build an app in the Productivity category
+          — e.g. Task Manager, To-do, Notes"), so the AI's own APP IDEA
+          CARD / BACKEND GATE sequence takes over from there. The
+          free-text "অন্য কিছু" row works on BOTH levels. The picker
+          lives while the chat holds no REAL user message yet — the
+          speak-first greeting above is an assistant entry and does not
+          count; busy hides it, the first typed/picked answer retires it
+          for good. */}
+      {buildPickerOpen && !busy && !speechPlaying && !entries.some((entry) => entry.role === "user") ? (
+        <div className="wb-ai-plan-card wb-ai-choice-gate">
+          <div className="wb-ai-plan-head">
+            <Hammer size={13} aria-hidden="true" />
+            <span>
+              {buildKind
+                ? `${BUILD_TYPES.find((type) => type.id === buildKind)?.label ?? "Build"} — which category?`
+                : "What do you want to build?"}
+            </span>
+            {/* Back — from the category card to the type card. */}
+            {buildKind ? (
+              <button
+                aria-label="Back to all build types"
+                className="wb-ai-choice-dismiss"
+                onClick={() => setBuildKind(null)}
+                title="পেছনে — সব ধরন"
+                type="button"
+              >
+                <ChevronLeft size={11} />
+              </button>
+            ) : null}
+            <button
+              aria-label="Dismiss — type your own idea instead"
+              className="wb-ai-choice-dismiss"
+              onClick={() => {
+                // Dismissing still speaks, and the card lands in the
+                // conversation UNANSWERED — re-answerable right there
+                // later (the raw block carries pickerKind so a late
+                // answer routes back into the build flow).
+                if (buildKind === null) {
+                  push({
+                    role: "assistant",
+                    text: resolvedChoiceEntryText(
+                      "What do you want to build?",
+                      BUILD_TYPES.map(({ id, label, hint }) => ({ id, label, hint })),
+                      undefined,
+                      undefined,
+                      "types",
+                    ),
+                    ts: Date.now(),
+                  });
+                } else {
+                  const kind = BUILD_TYPES.find((type) => type.id === buildKind);
+                  if (kind) {
+                    push({
+                      role: "assistant",
+                      text: resolvedChoiceEntryText(
+                        `${kind.label} — which category?`,
+                        kind.categories,
+                        undefined,
+                        undefined,
+                        kind.id,
+                      ),
+                      ts: Date.now(),
+                    });
+                  }
+                }
+                speakFromModel(
+                  "The user dismissed the build-picker card (the type or category step) without answering. Write 1-2 short, reassuring sentences telling them the card stays in the conversation above and they can answer it in place later, or simply type their idea.",
+                  undefined,
+                  "dismiss",
+                );
+                setBuildKind(null);
+                setBuildPickerOpen(false);
+              }}
+              title="এখন নয় — বন্ধ করো"
+              type="button"
+            >
+              <X size={11} />
+            </button>
+          </div>
+          {buildKind === null ? (
+            <ChoiceCard
+              onAnswer={(answerText, _rawBlock, answeredId) => {
+                // A known type opens its CATEGORY card; the "অন্য কিছু"
+                // free text goes straight to the chat — with the type
+                // question + resolved card left in the conversation.
+                if (answeredId === "__custom__") {
+                  push({
+                    role: "assistant",
+                    text: resolvedChoiceEntryText(
+                      "What do you want to build?",
+                      BUILD_TYPES.map(({ id, label, hint }) => ({ id, label, hint })),
+                      answeredId,
+                    ),
+                    ts: Date.now(),
+                  });
+                  setBuildPickerOpen(false);
+                  void send(`I want to build: ${answerText}`);
+                } else {
+                  // The answered TYPE card lands in the conversation too —
+                  // resolved (pick checked, rows locked) — so the two-level
+                  // flow reads as a chat trail: type card → category card →
+                  // answer, never a bottom-card swap. A short streamed
+                  // transition line bridges the two cards (never a silent
+                  // swap), and the category card opens only once it is
+                  // fully "said".
+                  const kind = BUILD_TYPES.find((type) => type.id === answeredId);
+                  const kindLabel = kind?.label ?? answeredId;
+                  // ORDER MATTERS: the answered type card drops into the
+                  // conversation IMMEDIATELY (the pick is a fact), THEN the
+                  // transition line streams BETWEEN the two cards, and only
+                  // when the last word lands does the category card open.
+                  // speechPlaying keeps the bottom card zone empty during
+                  // the line, so the speech always sits in the middle.
+                  push({
+                    role: "assistant",
+                    text: resolvedChoiceEntryText(
+                      "What do you want to build?",
+                      BUILD_TYPES.map(({ id, label, hint }) => ({ id, label, hint })),
+                      answeredId,
+                    ),
+                    ts: Date.now(),
+                  });
+                  speakFromModel(
+                    `The user just picked "${kindLabel}" as what they want to build. Write 1-2 short, encouraging sentences that lead into the category-selection card opening next.`,
+                    () => setBuildKind(answeredId),
+                    "typePick",
+                    kindLabel,
+                  );
+                }
+              }}
+              rawBlock="wb-build-picker-types"
+              spec={{ multi: false, options: BUILD_TYPES.map(({ id, label, hint }) => ({ id, label, hint })) }}
+            />
+          ) : (
+            <ChoiceCard
+              onAnswer={(answerText, _rawBlock, answeredId) => {
+                const kind = BUILD_TYPES.find((type) => type.id === buildKind);
+                // The category ask + resolved card land in the conversation
+                // BEFORE the picker closes — the pick stays readable as
+                // part of the chat, not just as the sent message.
+                if (kind) {
+                  push({
+                    role: "assistant",
+                    text: resolvedChoiceEntryText(`${kind.label} — which category?`, kind.categories, answeredId),
+                    ts: Date.now(),
+                  });
+                }
+                setBuildKind(null);
+                setBuildPickerOpen(false);
+                if (!kind || answeredId === "__custom__") {
+                  void send(`I want to build ${kind?.phrase ?? "something"}: ${answerText}`);
+                } else {
+                  const category = kind.categories.find((entry) => entry.id === answeredId);
+                  void send(
+                    `I want to build ${kind.phrase} in the "${category?.label ?? answerText}" category${
+                      category ? ` — e.g. ${category.hint}` : ""
+                    }`,
+                  );
+                }
+              }}
+              key={buildKind}
+              rawBlock={`wb-build-picker-cats-${buildKind}`}
+              spec={{
+                multi: false,
+                options: BUILD_TYPES.find((type) => type.id === buildKind)?.categories ?? [],
+              }}
+            />
+          )}
+        </div>
+      ) : null}
+
       {/* Pending ask_user_choice — the BACKEND GATE's mechanical checkbox
           card. The model's turn ended awaiting this pick; answering runs
           the choice through the normal send() flow. */}
@@ -3060,7 +3655,25 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
             <button
               aria-label="Dismiss this question without answering"
               className="wb-ai-choice-dismiss"
-              onClick={() => setPendingChoice(null)}
+              onClick={() => {
+                // Dismissing keeps the ask alive: the question + the
+                // UNANSWERED card land in the conversation (re-answerable
+                // in place later), and a line says so.
+                const choice = pendingChoice;
+                setPendingChoice(null);
+                if (choice) {
+                  push({
+                    role: "assistant",
+                    text: resolvedChoiceEntryText(choice.question, choice.options, undefined, choice.recommended),
+                    ts: Date.now(),
+                  });
+                }
+                speakFromModel(
+                  "The user dismissed the backend-choice card without answering. Write 1-2 short, reassuring sentences telling them the card stays in the conversation above and they can answer it in place later, or simply type their pick.",
+                  undefined,
+                  "dismiss",
+                );
+              }}
               title="এখন নয় — card বন্ধ করো (পরে লিখলেই চলবে)"
               type="button"
             >
@@ -3069,9 +3682,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
           </div>
           <ChoiceCard
             key={`gate-${pendingChoice.question}`}
-            onAnswer={(answerText) => answerPendingChoice(answerText)}
+            onAnswer={(answerText, _rawBlock, answeredId) => answerPendingChoice(answerText, answeredId)}
             rawBlock={JSON.stringify(pendingChoice)}
-            spec={{ multi: pendingChoice.multi, options: pendingChoice.options }}
+            spec={{ multi: pendingChoice.multi, options: pendingChoice.options, recommendedId: pendingChoice.recommended }}
           />
         </div>
       ) : null}
@@ -3166,7 +3779,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
           }}
           onKeyDown={(event) => {
             // Enter sends; Shift+Enter is a newline (chat convention).
-            if (event.key === "Enter" && !event.shiftKey && input.trim()) {
+            // The card gate blocks the Enter bypass — same rule as the
+            // disabled Send button: answer or dismiss the card first.
+            if (event.key === "Enter" && !event.shiftKey && input.trim() && !cardGateActive) {
               event.preventDefault();
               void send(input);
             }
@@ -3190,9 +3805,9 @@ export function AiPanel({ projectId, root, activePath, cursorLine, readCurrent, 
           <button
             aria-label="Send"
             className="wb-icon-btn wb-ai-send"
-            disabled={!input.trim()}
+            disabled={!input.trim() || cardGateActive}
             onClick={() => void send(input)}
-            title="Send"
+            title={cardGateActive ? "আগে কার্ডের উত্তর দিন বা ✕ চাপুন" : "Send"}
             type="button"
           >
             <Send size={14} />

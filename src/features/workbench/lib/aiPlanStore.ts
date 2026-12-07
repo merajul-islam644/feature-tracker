@@ -11,6 +11,8 @@ export type AiPendingChoice = {
   question: string;
   multi?: boolean;
   options: AiChoiceOption[];
+  /** The id the model recommends — renders as a badge on that row. */
+  recommended?: string;
 };
 
 export type AiPlanState = {

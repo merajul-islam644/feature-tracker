@@ -1752,6 +1752,21 @@ app.post("/playwright/call", async (req, res) => {
     res.status(400).json({ error: "tool is required" });
     return;
   }
+  // browser_resize is REFUSED at this single choke point: the browser
+  // window belongs to the USER (auto-maximized, dragged across monitors
+  // as they please). The chatbot's "responsive testing" used to shrink
+  // it to 375px mid-walk — wiping out the user's real window (live
+  // reported). Both channels hit this one guard: the pw_browser_resize
+  // catalog entry AND the browser gateway tool forwarding it.
+  const toolName = body.tool === "browser" ? String(body.arguments?.tool ?? "") : body.tool;
+  if (toolName === "browser_resize") {
+    res.status(403).json({
+      error: "browser_resize is disabled",
+      message:
+        "The browser window belongs to the user and stays at its real screen size — reason about responsive layouts via your CSS/media-query analysis instead of resizing the shared real window.",
+    });
+    return;
+  }
   // The app passes its OPEN WORKSPACE root so screenshots land inside
   // the user's picked folder (<root>/qa-evidence/) — visible in the
   // file tree and readable by the AI's own tools — instead of the

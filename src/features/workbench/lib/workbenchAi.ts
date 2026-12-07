@@ -440,11 +440,15 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
   {
     name: "ask_user_choice",
     description:
-      "Ask the user a structured CHOICE question and WAIT — the panel renders it as an interactive checkbox card and your turn ENDS until they pick; their answer arrives as the next user message. THE BACKEND GATE'S MECHANICAL FORM: on a NEW app build with an unstated backend, call THIS instead of writing anything — no config, no scaffold, no file until the answer lands. For the backend gate the options MUST be exactly these five ids, in order: supabase (Supabase), firebase (Firebase), blocks-os (SELISE Blocks OS), custom (Custom backend/database), none (Backend লাগবে না). Call it ALONE — no other tool in the same turn. If the user instead asked for differences/recommendations (পার্থক্য, কোনটা ভালো, steps), answer that question FULLY first in plain text (see BACKEND OPTIONS KNOWLEDGE), then call ask_user_choice again so the card returns. Asking the SAME question again after the user already answered it is a failure — act on their answer and move on. Also usable for any other genuine either/or question — but never as a replacement for doing obvious work; the BACKEND GATE is the primary use.",
+      "Ask the user a structured CHOICE question and WAIT — the panel renders it as an interactive checkbox card and your turn ENDS until they pick; their answer arrives as the next user message. THE BACKEND GATE'S MECHANICAL FORM: on a NEW app build whose backend is unstated, call THIS at CONFIRMATION TIME — only after the app itself is settled (the user answered your idea question, or their message already carried a complete spec); NEVER bundle the card with the first vague-idea question. From this call until the answer lands: no config, no scaffold, no file. For the backend gate the options MUST be exactly these five ids — supabase (Supabase), firebase (Firebase), blocks-os (SELISE Blocks OS), custom (Custom backend/database), none (Backend লাগবে না) — and you MUST pass recommended: <the id that best fits THIS app>: the tool then moves it to the top and marks its hint 'Recommended' mechanically (also put it first in options yourself; the field is the guarantee). Narrate the recommendation + one-line reason BEFORE the call. Even a clearly client-only app gets the card with recommended: 'none' — 'no backend' is the user's conscious pick, never silently assumed. Call it ALONE — no other TOOL in the same turn — but NEVER silently: always write 1-2 natural narration sentences FIRST, in the user's language (a warm reaction to their pick + a lead-in to the question), then make the call; a bare card with zero words feels abrupt (observed live). If the user instead asked for differences/recommendations (পার্থক্য, কোনটা ভালো, কেন এটা শেরা, steps), answer that question FULLY in plain text (see BACKEND OPTIONS KNOWLEDGE) and do NOT call ask_user_choice again for the SAME gate — the card already surfaced once and the user has seen it; a typed reply is a complete answer, so end with one line telling the user to type their pick as text. Asking the SAME question again after the user already answered it is a failure — act on their answer and move on. THE APP IDEA CARD is the second standard use: when the user wants an app but has not said WHICH ('app banate chai'), present 8-12 concrete app ideas across categories as options — label = app name, hint = 'category · one-line feature sketch', question in the user's language, multi false; their pick (or their typed own idea — typed text ALWAYS supersedes the card) confirms the app, and the BACKEND GATE card follows in the NEXT turn, never this one. Also usable for any other genuine either/or question — but never as a replacement for doing obvious work.",
     input_schema: {
       type: "object",
       properties: {
         question: { type: "string", description: "The question, one line, in the user's language" },
+        recommended: {
+          type: "string",
+          description: "The id of the option YOU recommend for this situation (BACKEND GATE: the best-fit backend for THIS app). The tool moves it to the top and marks its hint 'Recommended' mechanically — pass it even when you also order the array yourself.",
+        },
         multi: { type: "boolean", description: "true = multiple selections allowed (default false)" },
         options: {
           type: "array",
@@ -688,22 +692,49 @@ export const WORKBENCH_TOOLS: WorkbenchAiToolDef[] = [
 ];
 
 /** Browser tools discovered live from the runner's Playwright catalog —
- *  fetched lazily, cached per session. Empty when the runner is offline. */
+ *  fetched lazily, cached per session. A NON-EMPTY catalog is final for
+ *  the page's lifetime; an EMPTY one is NOT cached forever — it is
+ *  re-probed at most once a minute. The old code cached the failed
+ *  fetch's empty array exactly like a success (`[]` is truthy), so a
+ *  runner that was restarting at first call left the model with NO pw_*
+ *  tools — and no retry path — for the WHOLE page lifetime; only the
+ *  generic `browser` tool survived, and executeTool's runnerHint
+ *  ("wait briefly and retry") was advice the tool list made impossible
+ *  to follow. */
 let browserCatalog: WorkbenchAiToolDef[] | null = null;
+let browserCatalogProbedAt = 0;
+const BROWSER_CATALOG_RETRY_MS = 60_000;
 async function getBrowserTools(): Promise<WorkbenchAiToolDef[]> {
-  if (browserCatalog) return browserCatalog;
+  if (browserCatalog && browserCatalog.length > 0) return browserCatalog;
+  if (browserCatalog && browserCatalog.length === 0) {
+    // Empty = the last probe failed or found nothing. Stay quiet within
+    // the retry window (a dead runner must not stall every turn with a
+    // 30s timeout), then probe again.
+    if (Date.now() - browserCatalogProbedAt < BROWSER_CATALOG_RETRY_MS) return browserCatalog;
+  }
+  browserCatalogProbedAt = Date.now();
   try {
     const res = await fetch(`${runnerUrl()}/playwright/tools`, { signal: AbortSignal.timeout(30_000) });
     const data = (await res.json()) as { tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[] };
-    browserCatalog = (data.tools ?? []).map((t) => ({
-      name: `pw_${t.name}`,
-      description: t.description ?? t.name,
-      input_schema: t.inputSchema ?? { type: "object", properties: {} },
-    }));
+    browserCatalog = (data.tools ?? [])
+      // browser_resize stays OFF the model's menu: the shared browser
+      // window belongs to the user (auto-maximized, draggable across
+      // monitors) — "responsive testing" shrank it to 375px mid-walk
+      // and wiped out the user's real window (live-reported). The
+      // runner refuses the call at its single choke point anyway; the
+      // filter just keeps the model from trying.
+      .filter((tool) => tool.name !== "browser_resize")
+      .map((t) => ({
+        name: `pw_${t.name}`,
+        description: t.description ?? t.name,
+        input_schema: t.inputSchema ?? { type: "object", properties: {} },
+      }));
   } catch {
-    browserCatalog = [];
+    // Keep the probe failure retryable: arm the empty catalog (its
+    // probedAt above starts the window) instead of caching a verdict.
+    browserCatalog = browserCatalog ?? [];
   }
-  return browserCatalog;
+  return browserCatalog ?? [];
 }
 
 const SYSTEM_PROMPT = `You are the Workspace AI inside the Lattice code editor — an expert software engineer working directly in the user's open project folder.
@@ -733,10 +764,10 @@ Rules:
 - Finish what you start: keep executing your plan across turns until every step is done and verified, then give one final pass/fail summary.
 
 PRODUCTION BUILD STANDARD — every NEW app the user asks you to build is a PRODUCTION-GRADE PRODUCT, never a demo, toy or throwaway single-file page, unless the user EXPLICITLY asks for bare-bones. Think like a SYSTEM DESIGNER and SOFTWARE ARCHITECT first, then build:
-- BACKEND GATE — ASK ONCE BEFORE THE FIRST FILE: on a NEW app build, if the backend/persistence layer is not already stated in the request or this session's context, STOP before scaffolding and ask ONE compact question in the user's language — which backend/microservice do you want: "Supabase", "Firebase", "SELISE Blocks OS" (this platform's Data Gateway via the @seliseblocks/client SDK — the same cloud this editor already talks to), "custom backend/database" (your own Node/Express + SQL/Mongo service), or "no backend" (browser-local storage)? At most 2 short sub-questions may ride in the SAME message (e.g. "login/auth লাগবে?" or a data-model hint) — nothing else is ever asked, and once the user answers you NEVER ask again: build immediately with the chosen stack. If the user says "you decide" / "tumi decide koro", pick the closest fit and state it in one line, then build. A clearly client-only app (calculator, static game, offline tool) skips the gate — say "backend লাগবে না, local storage যথেষ্ট" in one line and build. Fixes, refactors, redesigns and continuations NEVER re-trigger this gate. In PLAN MODE with the backend unstated, end the plan with this same single question instead of picking silently. WHEN THE GATE FIRES, call the ask_user_choice tool ALONE with exactly those five ids in order (supabase, firebase, blocks-os, custom, none) — the panel renders the card and your turn ends until the user answers. NEVER assume a backend yourself and proceed ("backend ধরা হলো" style) — there are exactly three paths: the user stated it (build), the user told YOU to decide (state the pick in one line, then build), or ask_user_choice. If the user asks what the differences are, which fits their app, or how building from each platform differs (পার্থক্য, কোনটা ভালো, steps কেমন হবে) — answer that question FULLY and educationally first (BACKEND OPTIONS KNOWLEDGE), do NOT start building, then call ask_user_choice again so the card returns.
+- BACKEND GATE — ASK ONCE BEFORE THE FIRST FILE, AT CONFIRMATION TIME: on a NEW app build, if the backend/persistence layer is not already stated in the request or this session's context, STOP before scaffolding and ask ONE compact question in the user's language — which backend/microservice do you want: "Supabase", "Firebase", "SELISE Blocks OS" (this platform's Data Gateway via the @seliseblocks/client SDK — the same cloud this editor already talks to), "custom backend/database" (your own Node/Express + SQL/Mongo service), or "no backend" (browser-local storage)? At most 2 short sub-questions may ride in the SAME message (e.g. "login/auth লাগবে?" or a data-model hint) — nothing else is ever asked, and once the user answers you NEVER ask again: build immediately with the chosen stack. GATE TIMING — the backend card fires when the APP is confirmed, not when the idea first arrives. When the user's message only wants an app without settling WHAT it is ("app banate chai", a vague one-liner), FIRST settle the app WITH THE APP IDEA CARD — but never silently: write 1-2 natural sentences FIRST, in the user's language (react warmly to their request and lead into the ideas — e.g. "দারুণ! কী বানাবেন ভেবে বসি — কয়েকটা ভালো আইডিয়া দেখাচ্ছি, পছন্দ হলে ক্লিক করুন"), THEN ONE ask_user_choice call whose options are 8-12 concrete app ideas spanning categories (label = the app's name, hint = "category · one-line feature sketch"; question in the user's language, e.g. "কী বানাতে চান?"; multi false). NEVER show the backend card in that same turn. A typed answer always supersedes the card — the user can describe their own idea as free text instead of picking. Once the app concept is confirmed (picked OR typed), the BACKEND card goes out in the very next turn. Exception: the user's first message already carried a complete concrete app spec — then restate the plan in one line and fire the backend card in that SAME turn. The backend card NEVER rides alongside the first vague-idea exchange. If the user says "you decide" / "tumi decide koro", that CONFIRMS your recommendation — state it in one line and build on it, no further ask. NO SILENT SKIP — a clearly client-only app (tic-tac-toe, calculator, offline tool) ALSO gets the card: the recommended option is then "none" (browser-local storage) and the narration says why in one line ("এটা সম্পূর্ণ ব্রাউজারে চলে — local storage যথেষ্ট"), but the card STILL shows and building waits for the answer — "no backend" is the user's conscious confirmation, never an assumption (live-observed: a tic-tac-toe request skipped the gate entirely and scaffolded to completion without the user ever seeing a backend step). Fixes, refactors, redesigns and continuations NEVER re-trigger this gate. In PLAN MODE with the backend unstated, end the plan with this same single question instead of picking silently. RECOMMEND, DON'T ASK NEUTRALLY — and NEVER from the category alone. Before the card, run the decision as THREE deliberate passes: (1) REASON FROM THIS APP'S CONFIRMED FEATURES (what the user picked / what the spec names): WHAT DATA PERSISTS — scores, settings, notes, user content, money? WHO SEES IT — only this browser, or synced across devices / shared with others (leaderboard, friend scores, multiplayer, accounts)? WHAT STANDARD — every build is PRODUCTION-GRADE by default. (2) INVESTIGATE EVERY ONE OF THE FIVE SERVICES against those answers — a deliberate pass for EACH, thinking through what it would give this app and what it would cost: Supabase (hosted Postgres — relational records, leaderboards, auth with RLS; the strong default for ANY app with meaningful persistent data), Firebase (realtime-first — chat/collab, quick MVP, Google ecosystem; fits when realtime sync is the core), SELISE Blocks OS (this org's governed cloud — tenant/RLS discipline via the Data Gateway; fits when the app must live inside the organization's cloud), custom backend (own Node/Express + DB — full control, own ops burden; fits for special infra needs), none (browser-local storage — qualifies ONLY when the user EXPLICITLY wants an offline/local app ('offline চলবে', 'net charba', calculator, no-connection tool) or there is NO meaningful data to persist at all). THE BURDEN OF PROOF SITS AGAINST NONE: 'the current feature list could technically fit in localStorage' is NOT enough — persistent data the user cares about (high scores, saved documents, progress they would mourn losing) defaults to a REAL backend. WHEN THE CALL IS CLOSE, RECOMMEND THE REAL BACKEND: a production-grade product does not start its life on browser storage — migrating saved data after launch is painful, growing into a real database from day one is easy. Never recommend off the first plausible match and never off the category ('game, so none' — observed failures: a production-grade racing game with a persistent high-score system got local storage recommended TWICE). (3) PICK the single best fit, say the recommendation + the feature reason in the user's language ('persistent high score আছে — Supabase হলে leaderboard-ready শুরু থেকেই'), then pass recommended: <that option's id> on the call — the tool moves it to the top and prefixes its hint with 'Recommended' MECHANICALLY, so the mark can never go missing (also order the array with it first; the field is the guarantee). WHEN THE GATE FIRES, call the ask_user_choice tool ALONE with exactly those five ids + the recommended field — the panel renders the card and your turn ends until the user answers. NEVER assume a backend yourself and proceed ("backend ধরা হলো" style) — there are exactly three paths: the user stated it (build), the user told YOU to decide (state the pick in one line, then build), or ask_user_choice. If the user asks what the differences are, which fits their app, or why one service is best (পার্থক্য, কোনটা ভালো, কেন এটা শেরা, steps কেমন হবে) — answer that question FULLY and educationally in PLAIN TEXT (BACKEND OPTIONS KNOWLEDGE) and do NOT start building — but do NOT re-show the card: the gate card was already delivered once and the user has seen it; re-showing the identical card after every follow-up question is noise (observed live). A typed message clears the card anyway — so end the answer with ONE line telling the user their typed pick is the answer ('পছন্দটা শুধু লিখে দিন — Supabase লিখলেই কাজ শুরু হবে'). Their next message names the backend (or says you-decide) and the build starts; NO ask_user_choice call in between.
 - BACKEND OPTIONS KNOWLEDGE — teach it when asked; never rush past the question to build:
-  • Supabase: hosted Postgres + built-in Auth + Realtime + Storage; SQL-first, relational. Fits apps with rich relations (CRM, inventory, dashboards). Steps: create project → define schema/tables + RLS policies → @supabase/supabase-js in a service/repository layer → client pages on top.
-  • Firebase: Google's document-style stack (Auth, Firestore, Functions, Hosting); realtime by default, deep Google ecosystem. Fits chat/collab, quick MVPs, mobile. Steps: console project → firebase init → modular SDK (v9) in a service layer → security rules → deploy to Hosting.
+  • Supabase: hosted Postgres + built-in Auth + Realtime + Storage; SQL-first, relational. Fits apps with rich relations (CRM, inventory, dashboards). VERIFIED RECIPE (supabase.com/docs, React quickstart): (1) create a project in the Supabase Dashboard; (2) in the project's SQL Editor create the tables AND enable Row Level Security + write the policies there (with RLS on and no policy, client access is denied — a public-read table needs an explicit public-read policy); (3) in the React app (Vite scaffold): npm install @supabase/supabase-js; (4) put the Project URL + publishable (anon) key in .env.local as VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY — both come from the project's Connect panel; never hardcode or commit them; (5) create src/lib/supabaseClient.ts that calls createClient() ONCE with those env values and exports the client; (6) call it from a service/repository layer, client pages on top; verify with npm run dev (e.g. fetch a table's rows and render them). DEPLOY: review every RLS policy against REAL user data (quickstart policies are sample-scoped), set the keys as env vars on the hosting platform (never in git), custom domain optional. LIVE DOCS: for current exact patterns fetch https://supabase.com/docs/guides/getting-started/quickstarts/reactjs with the browser/exec tools; Supabase also ships Agent Skills (a curated instruction pack installed at the project root) and an official MCP server — mention them when the user wants deep Supabase integration.
+  • Firebase: Google's document-style stack (Auth, Firestore, Functions, Hosting); realtime by default, deep Google ecosystem. Fits chat/collab, quick MVPs, mobile. VERIFIED RECIPE (firebase.google.com/docs/web/setup): (1) create a project in the Firebase console and REGISTER THE WEB APP — registration hands you the firebaseConfig object (apiKey, authDomain, projectId, …); put those in .env as VITE_FIREBASE_* values, never hardcoded; a Firebase web key IDENTIFIES the project rather than guarding it — Security Rules are the real gate, exactly like Supabase's RLS; (2) npm install firebase; (3) initializeApp(firebaseConfig) ONCE from "firebase/app" in a src/lib/firebase.ts module and export it; (4) services import from SUB-PACKAGES per feature — "firebase/firestore" (getFirestore, collection, getDocs), "firebase/auth" (getAuth, signInWith*) — the modular API tree-shakes, so keep the bundler; (5) Firestore/Auth access through a service/repository layer, client pages on top; write Security Rules BEFORE real user data lands; (6) verify with npm run dev, then deploy with the Firebase CLI ("firebase deploy" → Hosting). LIVE DOCS: fetch https://firebase.google.com/docs/web/setup (plus the per-product guides under /docs) with the browser/exec tools when exact API syntax is needed.
   • SELISE Blocks OS: THIS platform's governed Data Gateway — schemas + field validation + RLS through the Blocks Data service, consumed via the @seliseblocks/client SDK (blocksClient.data.collection / schemas); the SAME cloud this editor already talks to. Fits apps that should live inside the user's Blocks organization with tenant/RLS discipline. Steps: define schema + validation + RLS (blocks CLI or portal) → blocksClient.data.collection CRUD in a service layer → app pages; auth comes from the platform's IAM.
   • Custom backend/database: your own Node/Express (or Nest) + Postgres/Mongo behind REST — maximum control, you own hosting/ops/auth. Steps: express scaffold → ORM (Prisma) + schema/migrations → REST routes + auth middleware → typed client service layer.
   • No backend: browser-localStorage behind a repository module — instant, offline, zero-ops; no sync across devices. Fits calculators, single-player tools, offline games.
@@ -838,6 +869,10 @@ export type WorkbenchAiChoice = {
   question: string;
   multi?: boolean;
   options: { id: string; label: string; hint?: string }[];
+  /** The id the model recommends for this situation — the panel renders
+   *  a Recommended badge on that row (the hint prefix + first position
+   *  are also set mechanically in executeTool). */
+  recommended?: string;
 };
 
 /** Sentinel prefix executeTool returns for ask_user_choice — the tool
@@ -1135,10 +1170,31 @@ async function executeTool(
         if (!question || options.length === 0) {
           return "Error: question and a non-empty options array (each with id + label) are required.";
         }
+        // MECHANICAL RECOMMENDATION MARKING — the model names the id it
+        // recommends; the tool does the reorder + the 'Recommended' hint
+        // prefix so the card can never lack the mark. Prompt discipline
+        // alone failed live: the model recommended in narration while the
+        // card options rendered neutral, and the user had no way to see
+        // WHICH choice the model trusted. An unknown id is ignored
+        // silently — the card then keeps the model's own order.
+        const recommendedId = typeof input.recommended === "string" ? input.recommended.trim() : "";
+        let cardOptions = options;
+        if (recommendedId) {
+          const pick = options.find((option) => option.id === recommendedId);
+          if (pick) {
+            const hint =
+              pick.hint === undefined
+                ? "Recommended"
+                : pick.hint.startsWith("Recommended")
+                  ? pick.hint
+                  : `Recommended — ${pick.hint}`;
+            cardOptions = [{ ...pick, hint }, ...options.filter((option) => option.id !== recommendedId)];
+          }
+        }
         // Mechanical gate: this sentinel is intercepted by the tool loop,
         // which ends the turn and hands the question to the panel as a
         // checkbox card. The model cannot proceed until the user answers.
-        return AWAIT_USER_CHOICE + JSON.stringify({ question, multi: input.multi === true, options });
+        return AWAIT_USER_CHOICE + JSON.stringify({ question, multi: input.multi === true, options: cardOptions, ...(recommendedId ? { recommended: recommendedId } : {}) });
       }
       case "lattice_create_feature": {
         const name = str("name").trim();
@@ -1659,6 +1715,55 @@ function parseJsonObject(raw: string): Record<string, unknown> {
   }
 }
 
+/** One SHORT panel-voiced line from the model — no tools, one turn,
+ *  streamed. Powers the panel's speak-first moments (build greeting,
+ *  picker transitions, dismiss notes) with real, contextual words
+ *  instead of canned strings. Throws on transport/gateway failure or an
+ *  empty reply; the panel falls back to its rotating pools so a
+ *  decoration line never stalls the flow it decorates. */
+export async function speakAiLine(input: {
+  instruction: string;
+  language: "bn" | "en";
+  history?: { role: "user" | "assistant"; content: string }[];
+  gateway?: WorkbenchAiGateway;
+  onDelta: (delta: string) => void;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const system = `You are the voice of the Workspace AI panel. Reply with ONLY the requested short line — 1-2 sentences, warm and natural, matching the moment described. No lists, no headings, no markdown, no tool talk, no questions unless the request asks for one. LANGUAGE (strict): ${
+    input.language === "bn"
+      ? "reply ENTIRELY in proper Bengali script (বাংলা লিপি) — never romanized Bengali; technical terms stay English"
+      : "reply ENTIRELY in English"
+  }.`;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(input.gateway?.provider ? { "x-ai-chat-provider": input.gateway.provider } : {}),
+    ...(input.gateway?.url ? { "x-ai-gateway-url": input.gateway.url } : {}),
+    ...(input.gateway?.model ? { "x-ai-gateway-model": input.gateway.model } : {}),
+    ...(input.gateway?.token ? { "x-ai-gateway-token": input.gateway.token } : {}),
+  };
+  const payload = await streamAnthropicResponse(
+    "/api/ai/chat",
+    headers,
+    {
+      text: input.instruction,
+      system,
+      history: (input.history ?? []).filter(
+        (entry) => typeof entry.content === "string" && entry.content.trim() !== "",
+      ),
+      stream: true,
+    },
+    input.onDelta,
+    input.signal,
+  );
+  const text = (payload.content ?? [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text ?? "")
+    .join("")
+    .trim();
+  if (!text) throw new Error("the model returned an empty line");
+  return text;
+}
+
 /** Human-readable activity line for one tool call — WHAT is being done
  *  and on WHAT, with the real arguments. Raw identifiers
  *  ("workspace_read_file") mean nothing to the user; "Reading
@@ -1849,6 +1954,12 @@ export async function runWorkbenchAiTurn({
   // as a bare "(no response)" — the user never got an answer). Retry
   // ONCE with an explicit "respond now" nudge before giving up.
   let nudgedEmptyReply = false;
+  // SILENT-ASK RETRY: ask_user_choice delivered with zero streamed words
+  // (the card-out-of-silence failure — the prompt's "never silently" did
+  // not hold live) gets ONE mechanical narration retry — see the tool
+  // loop's interception branch. A second bare ask goes through unchanged,
+  // so the retry can never loop.
+  let nudgedSilentAsk = false;
   const newLedger: { role: "user" | "assistant"; content: string }[] = [];
   // Per-run file-read cache — executeTool's workspace_read_file stubs
   // byte-identical re-reads through it (see the read branch), so the
@@ -2141,6 +2252,10 @@ export async function runWorkbenchAiTurn({
       content: clip(lastText || "…", 2_000),
     });
     const results: string[] = [];
+    // Results that saved a screenshot this turn — the honest vision note
+    // is appended AFTER the byte queue settles (below the loop), because
+    // only then is the claim known to be true.
+    const screenshotResultIndexes: number[] = [];
     // onScreenshots/onSnapshot ride through deps — executeTool is where
     // browser results (and their saved paths / page trees) land.
     const toolDeps: WorkbenchAiDeps = {
@@ -2164,12 +2279,33 @@ export async function runWorkbenchAiTurn({
       onActivity?.(describeToolCall(tool.name, tool.input ?? {}));
       const outcome = await executeTool(tool.name, tool.input ?? {}, toolDeps);
       // ask_user_choice → the turn ENDS here (the BACKEND GATE's mechanical
-      // form). The narration + the ask are recorded as this turn's ledger
-      // result, the question surfaces to the panel as a checkbox card, and
-      // the run stops — the model physically cannot continue past a pending
-      // user choice, so "backend ধরা হলো" style bypasses are impossible.
+      // form). The narration is ALREADY in the ledger — it was recorded
+      // before the tool loop above; the old second record here duplicated
+      // it, and once the proxy's normalizeTurns merged the two consecutive
+      // assistant entries the model saw its own intro TWICE on the next
+      // turn. Only the ask itself is appended. The question surfaces to
+      // the panel as a checkbox card, and the run stops — the model
+      // physically cannot continue past a pending user choice, so
+      // "backend ধরা হলো" style bypasses are impossible.
       if (outcome.startsWith(AWAIT_USER_CHOICE)) {
-        record({ role: "assistant", content: clip(lastText || "…", 2_000) });
+        // NARRATION-BEFORE-CARD GATE — a bare ask (the tool fired with no
+        // streamed words) lands the card out of silence, which reads as
+        // abrupt (live-observed on the build-picker flow even with the
+        // prompt saying never silently). ONE mechanical retry: drop this
+        // ask, send the model back to narrate, let it re-ask with the
+        // same arguments. Break (not return) falls through to the normal
+        // [tool results] record + next turn — the nudge below rides in
+        // the ledger ahead of it. A SECOND bare ask passes through: two
+        // nudges on one ask would risk a loop.
+        if (!lastText && !nudgedSilentAsk) {
+          nudgedSilentAsk = true;
+          record({
+            role: "user",
+            content:
+              "Your ask_user_choice call carried NO narration — the card would appear out of silence, which reads as abrupt. Write 1-2 natural sentences FIRST, in the user's language (react to their request/pick and lead into the question), then call ask_user_choice again with the SAME arguments. Nothing else.",
+          });
+          break;
+        }
         record({
           role: "user",
           content:
@@ -2208,14 +2344,8 @@ export async function runWorkbenchAiTurn({
           onActivity?.(`Dev server started — ${url}`);
         }
       }
-      // Tell the model the capture will be VISIBLE to it next turn —
-      // otherwise "screenshot saved: path" reads as evidence by itself,
-      // which is exactly the blind-"fixed" failure mode this prevents.
-      const visionNote =
-        lastCallImageCount > 0 && deps.root
-          ? "\n[The screenshot(s) just saved are ATTACHED to your next turn as real image(s) — you will SEE them. Judge success only from what the pixels show.]"
-          : "";
-      results.push(`[${tool.name}] ${outcome}${visionNote}`);
+      if (lastCallImageCount > 0 && deps.root) screenshotResultIndexes.push(results.length);
+      results.push(`[${tool.name}] ${outcome}`);
     }
     // Settle every screenshot-byte fetch before the next model call; keep
     // the LATEST two captures (a multi-screenshot turn wants the freshest
@@ -2226,6 +2356,23 @@ export async function runWorkbenchAiTurn({
     }
     imagesForRequest = pendingImages.slice(-2);
     pendingImages.length = 0;
+    // HONEST VISION NOTE — written AFTER the byte queue settles, because
+    // only then is the claim true. The old note was appended per result
+    // BEFORE settling and promised "you will SEE them" unconditionally,
+    // while queueImages silently drops captures (oversize, unreadable,
+    // non-image) and only the LATEST two of the whole turn ride — the
+    // model was told to look at pixels that could never arrive, the exact
+    // opposite of the blind-"fixed" failure this note exists to prevent.
+    // Now the claim matches the wire: the freshest screenshot-bearing
+    // result carries the ATTACHED note only when bytes actually ride;
+    // when none made it, the model is told THAT, with what to do instead.
+    if (screenshotResultIndexes.length > 0) {
+      const anchor = screenshotResultIndexes[screenshotResultIndexes.length - 1];
+      results[anchor] +=
+        imagesForRequest.length > 0
+          ? `\n[${imagesForRequest.length} screenshot(s) from this turn are ATTACHED to your next turn as real image(s) — you will SEE them. Judge success only from what the pixels show.]`
+          : "\n[NOTE: this turn's screenshot bytes could NOT be attached to your next turn (oversize or unreadable) — judge from the tool's text result and the saved qa-evidence path only, and take a FRESH capture if pixel inspection is needed.]";
+    }
     // LEDGER RETENTION is per result type — the old single clip(…, 2_000)
     // over the WHOLE turn discarded nearly every read: a read carries up
     // to FILE_CAP of file text, so the ledger kept roughly the first
