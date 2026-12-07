@@ -58,11 +58,14 @@ function ensureChild() {
     // --isolated: the AI gets its OWN ephemeral browser — without this it
     // attached to the shared persistent profile and drove the SAME
     // browser window the developer is testing in.
-    // --viewport-size: the default 1036×566 viewport made every capture
-    // a cramped crop — screenshots missed half the page and accessibility
-    // snapshots kept truncating mid-form. A real desktop viewport fixes
-    // both the crawl and the evidence images.
-    [...(isWin ? ["/d", "/s", "/c", "npx"] : []), MCP_PACKAGE, "--isolated", "--viewport-size=1440,900"],
+    // NO --viewport-size pin anymore: the pinned 1440×900 rendered every
+    // page at exactly 1440 CSS px regardless of the real window — on a
+    // bigger monitor the right side showed as dead white, and on a
+    // smaller laptop screen the right part of the page was CLIPPED
+    // outright (both live-observed by the user). The viewport now follows
+    // the real window, and fitWindowToScreen() grows the window to the
+    // monitor once per session.
+    [...(isWin ? ["/d", "/s", "/c", "npx"] : []), MCP_PACKAGE, "--isolated"],
     { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
   );
   child = next;
@@ -129,6 +132,11 @@ async function ensureReady() {
       }, 120_000);
       c.stdin.write(frameMessage({ jsonrpc: "2.0", method: "notifications/initialized" }));
       ready = true;
+      // The Chromium window appears shortly after initialize — maximize
+      // it with a few retries (npx cold-start + window creation lag), so
+      // it fills whatever monitor it opened on and ANY monitor the user
+      // later drags it to (native maximized-drag behavior).
+      [2000, 5000, 9000].forEach((delay) => setTimeout(() => maximizeChromiumWindow(), delay));
     } catch (error) {
       // A failed initialize poisons the child (a second initialize on the
       // same connection is a protocol error) — kill it so the next call
@@ -153,6 +161,29 @@ function enqueueTool(task) {
   const next = toolQueue.then(task, task);
   toolQueue = next.catch(() => undefined);
   return next;
+}
+
+/** MAXIMIZE the browser window (Windows) — the whole screen-fit story in
+ *  one native move: a maximized window fills the monitor it is on, and
+ *  when the user DRAGS it to another monitor, Windows itself re-fills
+ *  the new monitor — zero runner involvement, no resize racing with the
+ *  navigating chatbot (live user rule: "shob screen a properly dekhai").
+ *  Finds the Chromium top-level window through the MCP child's process
+ *  tree (chrome's parent = the MCP node child), then ShowWindow(SW_MAXIMIZE). */
+function maximizeChromiumWindow() {
+  if (process.platform !== "win32" || !child || child.exitCode !== null) return;
+  const mcpPid = child.pid;
+  const script = [
+    "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c);' -Name W -Namespace N;",
+    `$kids = Get-CimInstance Win32_Process -Filter "ParentProcessId=${mcpPid}" | Select-Object -ExpandProperty ProcessId;`,
+    "$ws = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $kids -contains $PSItem.Id -and $PSItem.MainWindowHandle -ne 0 } | Select-Object -ExpandProperty MainWindowHandle;",
+    "foreach ($h in $ws) { [N.W]::ShowWindow([IntPtr]$h, 3) }",
+  ].join("\n");
+  const ps = spawn("powershell", ["-NoProfile", "-Command", script], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  ps.on("error", () => undefined); // powershell missing → nothing to do
 }
 
 /** Connection status for the /mcp slash command. */
